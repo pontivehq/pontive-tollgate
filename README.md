@@ -116,11 +116,13 @@ the route's path template's parameters are route.id
 
 The image is `ghcr.io/pontivehq/tollgate`, for `linux/amd64` and `linux/arm64`: one static binary on distroless, running as a non-root user. Each release is tagged `vX.Y.Z`, and `vX.Y` moves to the latest patch; the release notes name the digest. Pin the digest.
 
+<!-- x-release-please-start-version -->
 ```sh
 docker run --rm -e PONTIVE_SECRET_KEY -p 9001:9001 -p 9090:9090 \
   -v "$PWD/tollgate.yaml:/etc/tollgate/tollgate.yaml:ro" \
-  ghcr.io/pontivehq/tollgate:v0.1.0 # x-release-please-version
+  ghcr.io/pontivehq/tollgate:v0.1.0
 ```
+<!-- x-release-please-end -->
 
 From source:
 
