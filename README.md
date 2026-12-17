@@ -155,7 +155,7 @@ The image is `ghcr.io/pontivehq/tollgate`, for `linux/amd64` and `linux/arm64`: 
 ```sh
 docker run --rm -e PONTIVE_SECRET_KEY -p 9001:9001 -p 9090:9090 \
   -v "$PWD/tollgate.yaml:/etc/tollgate/tollgate.yaml:ro" \
-  ghcr.io/pontivehq/tollgate:v0.1.0
+  ghcr.io/pontivehq/tollgate:v0.1.1
 ```
 <!-- x-release-please-end -->
 
