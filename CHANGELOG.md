@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.1](https://github.com/pontivehq/tollgate/compare/v0.1.0...v0.1.1) (2026-12-17)
+
+
+### Features
+
+* decide mapped entries with Pontive, charge paid calls, and answer MCP refusals as tool errors ([bdee5ac](https://github.com/pontivehq/tollgate/commit/bdee5acbba186affeff700c96d17853710723959))
+
 ## 0.1.0 (2026-12-17)
 
 
