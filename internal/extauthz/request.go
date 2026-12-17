@@ -35,6 +35,12 @@ type request struct {
 	size int64
 	// partial is the gateway's word that body is cut short.
 	partial bool
+
+	// What the Check found, for its metrics and span (observe.go). entry is
+	// the map entry the call matched, "" for none. reason and refusedBy name
+	// a refusal, a decision's reason and refused_by; when reason is "" it is
+	// read from the refusal's body.
+	entry, reason, refusedBy string
 }
 
 func readRequest(req *authv3.CheckRequest) *request {

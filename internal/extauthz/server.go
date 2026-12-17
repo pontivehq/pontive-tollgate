@@ -23,10 +23,13 @@ import (
 	pontive "github.com/pontivehq/pontive-go"
 	"github.com/pontivehq/pontive-go/management"
 	"github.com/pontivehq/pontive-go/resourceserver"
+	"go.opentelemetry.io/otel/trace"
+	"go.opentelemetry.io/otel/trace/noop"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/status"
 
 	"github.com/pontivehq/pontive-tollgate/internal/mapfile"
+	"github.com/pontivehq/pontive-tollgate/internal/observe"
 )
 
 // DefaultMaxBodyBytes bounds the MCP body Tollgate reads: 1 MiB, the limit
@@ -44,11 +47,17 @@ type Options struct {
 	ManagementURL string
 	// MaxBodyBytes bounds the MCP body; DefaultMaxBodyBytes when zero.
 	MaxBodyBytes int64
-	// HTTPClient fetches the issuers' keys and the API's scopes. Default:
-	// the resource server's, with a 10-second timeout.
+	// HTTPClient makes every request to Pontive: the issuers' keys, the
+	// API's scopes, checks and decisions. Each is counted and traced. Default:
+	// a client with a 10-second timeout.
 	HTTPClient *http.Client
 	// Logger receives refusals and failures. slog.Default() when nil.
 	Logger *slog.Logger
+	// Metrics count Checks and requests to Pontive; nil counts nothing.
+	Metrics *observe.Metrics
+	// TracerProvider traces Checks and requests to Pontive; nil traces
+	// nothing.
+	TracerProvider trace.TracerProvider
 }
 
 // Server answers Authorization/Check for one map.
@@ -59,6 +68,11 @@ type Server struct {
 	rs      *resourceserver.ResourceServer
 	logger  *slog.Logger
 	maxBody int64
+
+	// client makes every request to Pontive, counted and traced.
+	client  *http.Client
+	metrics *observe.Metrics
+	tracer  trace.Tracer
 }
 
 // New returns the server for a map.
@@ -67,12 +81,18 @@ func New(m *mapfile.Map, opts Options) (*Server, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	tp := opts.TracerProvider
+	if tp == nil {
+		tp = noop.NewTracerProvider()
+	}
+	tracer := tp.Tracer("github.com/pontivehq/pontive-tollgate")
+	client := httpClient(opts.HTTPClient, m, opts.Metrics, tracer)
 	cfg := resourceserver.Config{
 		Issuers:       m.Issuers,
 		Resource:      m.Resource,
 		Scopes:        m.Scopes,
 		UnlistedTools: resourceserver.UnlistedToolsDeny,
-		HTTPClient:    opts.HTTPClient,
+		HTTPClient:    client,
 		Logger:        logger,
 	}
 	key := strings.TrimSpace(opts.SecretKey)
@@ -106,7 +126,7 @@ func New(m *mapfile.Map, opts Options) (*Server, error) {
 	if maxBody <= 0 {
 		maxBody = DefaultMaxBodyBytes
 	}
-	return &Server{m: m, rs: rs, logger: logger, maxBody: maxBody}, nil
+	return &Server{m: m, rs: rs, logger: logger, maxBody: maxBody, client: client, metrics: opts.Metrics, tracer: tracer}, nil
 }
 
 // Register registers the server's Authorization service.
@@ -130,7 +150,9 @@ func (s *Server) Prime(ctx context.Context) error {
 // ended before it was answered.
 func (s *Server) Check(ctx context.Context, req *authv3.CheckRequest) (*authv3.CheckResponse, error) {
 	r := readRequest(req)
+	ctx, done := s.observe(ctx, r)
 	resp, err := s.check(ctx, r)
+	done(resp, err)
 	if err != nil {
 		return nil, status.FromContextError(err).Err()
 	}
@@ -189,6 +211,7 @@ func (s *Server) checkRoute(ctx context.Context, r *request) (*authv3.CheckRespo
 	var scopes []string
 	if route != nil {
 		scopes = route.Scopes
+		r.entry = route.Name
 	}
 	p, refused, err := s.verify(ctx, r, scopes)
 	if refused != nil || err != nil {
@@ -243,8 +266,11 @@ func (s *Server) checkMCP(ctx context.Context, r *request) (*authv3.CheckRespons
 		}
 		return s.refuse(r, p, entry, resp, why), nil
 	}
-	if e := s.m.MCP.Tools[msg.ToolCall.Name]; e != nil && e.Decides() {
-		return s.notYet(r, p, e), nil
+	if e := s.m.MCP.Tools[msg.ToolCall.Name]; e != nil {
+		r.entry = e.Name
+		if e.Decides() {
+			return s.notYet(r, p, e), nil
+		}
 	}
 	return allow(r, p), nil
 }
@@ -416,6 +442,7 @@ func (s *Server) refuse(r *request, p *resourceserver.Principal, entry string, r
 	attrs := []any{"method", r.method, "path", r.path, "status", resp.Status, "reason", why}
 	if entry != "" {
 		attrs = append(attrs, "entry", entry)
+		r.entry = entry
 	}
 	if p != nil {
 		attrs = append(attrs, "sub", p.Sub)
