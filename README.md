@@ -1,3 +1,5 @@
+![Pontive Tollgate: external authorization for Envoy, Istio and agentgateway](https://raw.githubusercontent.com/pontivehq/tollgate/main/.github/assets/banner.png)
+
 # Pontive Tollgate
 
 **Pontive's external authorization service for Envoy, Istio and agentgateway.**
