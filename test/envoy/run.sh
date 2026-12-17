@@ -2,7 +2,8 @@
 # The gateway tests against Envoy in Docker Compose (pontive-spec 58 §10):
 # deploy/compose's Envoy and upstream, Tollgate built from this checkout,
 # and the stand-in Pontive. Three rounds: the map's unmapped: verify, then
-# deny, then Tollgate stopped, which the gateway must fail closed on.
+# deny, then Tollgate stopped, which the gateway must fail closed on. After
+# the first, Envoy's access log must hold Tollgate's dynamic metadata.
 #
 #   test/envoy/run.sh
 set -euo pipefail
@@ -15,6 +16,7 @@ export E2E_TOLLGATE_METRICS=http://127.0.0.1:9090
 export GOWORK=off
 
 compose() { docker compose -p tollgate-e2e -f deploy/compose/compose.yaml -f test/envoy/compose.yaml "$@"; }
+export -f compose
 
 # ready waits until Tollgate is ready and Envoy reaches it.
 ready() {
@@ -43,6 +45,7 @@ echo "::group::unmapped: verify"
 E2E_UNMAPPED=verify compose up --detach --build --quiet-pull
 ready
 E2E_UNMAPPED=verify go test -tags e2e -count=1 -v ./test/e2e
+test/e2e/accesslog.sh compose logs --no-color envoy
 echo "::endgroup::"
 
 echo "::group::unmapped: deny"

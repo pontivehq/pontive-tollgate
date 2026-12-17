@@ -2,7 +2,8 @@
 # The gateway tests through Istio on kind (pontive-spec 58 section 10): the
 # cases need no decision from Pontive, run from a pod in the cluster, first
 # through a sidecar, then through an ambient waypoint, then with Tollgate
-# stopped, which each must fail closed on.
+# stopped, which each must fail closed on. After each of the first two, the
+# proxy's access log must hold Tollgate's dynamic metadata.
 #
 # Needs docker, kind, kubectl and istioctl on PATH, and:
 #
@@ -90,6 +91,7 @@ suite() {
 
 group "through a sidecar"
 suite e2e http://whoami.sidecar.svc.cluster.local:8080
+test/e2e/accesslog.sh kubectl -n sidecar logs deploy/whoami -c istio-proxy
 endgroup
 
 # A fresh Tollgate, whose key set has not been refetched: the key set test
@@ -99,6 +101,7 @@ kubectl -n pontive rollout status deploy/tollgate --timeout=180s
 
 group "through an ambient waypoint"
 suite ambient http://whoami.ambient.svc.cluster.local:8080
+test/e2e/accesslog.sh kubectl -n ambient logs deploy/waypoint
 endgroup
 
 group "Tollgate stopped: both fail closed"

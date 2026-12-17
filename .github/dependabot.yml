@@ -16,8 +16,12 @@ updates:
     directories: [/, /test/standin]
     schedule:
       interval: weekly
-  # The Compose example's Envoy and upstream.
+  # The Compose example's Envoy and upstream. Its Tollgate tag is
+  # release-please's to move, at each release.
   - package-ecosystem: docker-compose
     directory: /deploy/compose
     schedule:
       interval: weekly
+    ignore:
+      - dependency-name: pontivehq/tollgate
+      - dependency-name: ghcr.io/pontivehq/tollgate

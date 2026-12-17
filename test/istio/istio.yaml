@@ -6,6 +6,11 @@ kind: IstioOperator
 spec:
   profile: ambient
   meshConfig:
+    # JSON access logs carrying Tollgate's dynamic metadata, which the tests
+    # read from the sidecar and the waypoint.
+    accessLogFile: /dev/stdout
+    accessLogEncoding: JSON
+    accessLogFormat: '{"method":"%REQ(:METHOD)%","path":"%REQ(:PATH)%","status":"%RESPONSE_CODE%","tollgate":"%DYNAMIC_METADATA(envoy.filters.http.ext_authz)%"}'
     extensionProviders:
       - name: pontive
         envoyExtAuthzGrpc:
@@ -13,6 +18,7 @@ spec:
           port: 9001
           timeout: 3s                    # Istio's default is 600 s
           failOpen: false
+          statusOnError: "403"
           includeRequestBodyInCheck:
             maxRequestBytes: 1048576
             allowPartialMessage: false
