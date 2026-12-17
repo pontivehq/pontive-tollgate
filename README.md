@@ -2,7 +2,7 @@
 
 **Pontive's external authorization service for Envoy, Istio and agentgateway.**
 
-Tollgate is an `ext_authz` gRPC server you run beside your gateway. For every call to your API or MCP server it:
+Tollgate is an external authorization (`ext_authz`, ext-authz) gRPC server you run beside your gateway. For every call to your API or MCP server it:
 
 - verifies the Pontive access token locally, audience included;
 - reads the route, or the MCP tool and its arguments from the JSON-RPC body;
@@ -13,7 +13,7 @@ Charging is opt-in per route: an entry with a billing feature is checked and cha
 
 ## Status: under construction
 
-Not released yet. This build verifies tokens, reads MCP calls, holds tools and routes to their scopes, and lets unmapped calls through or refuses them. An entry that names a `permission` or a `feature` is not decided yet: Tollgate refuses its calls with `503` and logs why, and never lets them through. Deciding them with Pontive, metrics, health checks and the image come next.
+Not released yet. This build verifies tokens, reads MCP calls, holds tools and routes to their scopes, and lets unmapped calls through or refuses them, with metrics, traces, health checks, an image and example manifests. An entry that names a `permission` or a `feature` is not decided yet: Tollgate refuses its calls with `503` and logs why, and never lets them through. Deciding them with Pontive comes next.
 
 ## How it works
 
@@ -114,17 +114,30 @@ the route's path template's parameters are route.id
 
 ## Running it
 
+The image is `ghcr.io/pontivehq/tollgate`, for `linux/amd64` and `linux/arm64`: one static binary on distroless, running as a non-root user. Each release is tagged `vX.Y.Z`, and `vX.Y` moves to the latest patch; the release notes name the digest. Pin the digest.
+
+```sh
+docker run --rm -e PONTIVE_SECRET_KEY -p 9001:9001 -p 9090:9090 \
+  -v "$PWD/tollgate.yaml:/etc/tollgate/tollgate.yaml:ro" \
+  ghcr.io/pontivehq/tollgate:v0.1.0 # x-release-please-version
+```
+
+From source:
+
 ```sh
 go run ./cmd/tollgate -check -map tollgate.yaml   # check the map, then exit
-PONTIVE_SECRET_KEY=pontive_sk_… go run ./cmd/tollgate -map tollgate.yaml -listen :9001
+PONTIVE_SECRET_KEY=pontive_sk_… go run ./cmd/tollgate -map tollgate.yaml
 ```
 
 | Flag | Environment | Default |
 |---|---|---|
-| `-map` | `TOLLGATE_MAP` | `tollgate.yaml` |
-| `-listen` | `TOLLGATE_LISTEN` | `:9001` |
+| `-map` | `TOLLGATE_MAP` | `tollgate.yaml`; `/etc/tollgate/tollgate.yaml` in the image |
+| `-listen` | `TOLLGATE_LISTEN` | `:9001`, the gateway's gRPC port |
+| `-metrics-listen` | `TOLLGATE_METRICS_LISTEN` | `:9090`: `/metrics`, `/healthz` and `/readyz` |
 | `-management-url` | `PONTIVE_MANAGEMENT_URL` | the region the secret key names |
 | `-max-body-bytes` | `TOLLGATE_MAX_BODY_BYTES` | 1 MiB |
+| `-check` | | check the map, then exit |
+| `-version` | | print the version, then exit |
 
 The secret key, a `decision` key of your instance, comes from `PONTIVE_SECRET_KEY` only, never a flag or the map. It is required with `api_id` and for entries that ask Pontive.
 
@@ -142,7 +155,85 @@ The gateway sends Tollgate the body of MCP requests, and fails closed. For Envoy
     with_request_body: { max_request_bytes: 1048576, allow_partial_message: false }
 ```
 
-Tollgate's gRPC port is for the gateway alone: keep other callers out of it.
+For Istio, an extension provider in the mesh config and an `AuthorizationPolicy` with `action: CUSTOM`, on a workload's sidecar or, in ambient mode, its waypoint:
+
+```yaml
+meshConfig:
+  extensionProviders:
+  - name: pontive
+    envoyExtAuthzGrpc:
+      service: tollgate.pontive.svc.cluster.local
+      port: 9001
+      timeout: 3s
+      includeRequestBodyInCheck: { maxRequestBytes: 1048576 }
+---
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata: { name: files-mcp-pontive, namespace: files }
+spec:
+  selector: { matchLabels: { app: files-mcp } }     # or targetRefs to a waypoint in ambient mode
+  action: CUSTOM
+  provider: { name: pontive }
+  rules: [{}]
+```
+
+Tollgate's gRPC port is for the gateway alone: every Check it answers can spend a paid decision. Keep other callers out of it.
+
+### Deploying
+
+- **Kubernetes:** [`deploy/kubernetes`](deploy/kubernetes) is a Kustomization: two replicas spread across nodes with a PodDisruptionBudget, probes on `/readyz` and `/healthz`, a read-only non-root container, the map as a ConfigMap, a Service, and a NetworkPolicy that lets in only your gateway and your Prometheus, and lets out only DNS and HTTPS. Edit `tollgate.yaml` and the NetworkPolicy's selectors, create the Secret holding `PONTIVE_SECRET_KEY` yourself, then `kubectl apply -k deploy/kubernetes`.
+- **Docker Compose:** [`deploy/compose`](deploy/compose) runs Envoy, with the filter above, in front of a sample upstream that echoes what it receives. Edit `tollgate.yaml`, set `PONTIVE_SECRET_KEY`, and `docker compose -f deploy/compose/compose.yaml up`; Envoy listens on `localhost:8080`.
+
+CI runs that Compose file on every push, with Tollgate built from the commit and a stand-in Pontive, through the cases of the conformance plan that need no decision ([`test/envoy`](test/envoy)).
+
+## Operating it
+
+**Metrics,** in Prometheus's format on `/metrics` of the metrics port:
+
+| Metric | What it counts |
+|---|---|
+| `tollgate_checks_total{outcome, reason, refused_by, entry}` | Checks answered. `outcome` is `public`, `verified`, `allowed`, `replayed`, `refused`, or `error` for a `5xx` or a Check the gateway gave up on; `reason` is the refusal's code, such as `invalid_token` or `insufficient_scope`; `entry` names the map entry, empty for an unmapped call. |
+| `tollgate_check_duration_seconds{outcome}` | How long a Check took. |
+| `tollgate_checks_in_flight` | Checks being answered. |
+| `tollgate_pontive_requests_total{call, result}` | Requests to Pontive: `call` is `keys`, `scopes`, `metadata`, `check`, `decision` or `other`; `result` the status class, or `error` when no answer came. |
+| `tollgate_pontive_request_duration_seconds{call}` | How long Pontive took. |
+| `tollgate_scopes_refreshes_total{result}`, `tollgate_scopes_last_refresh_timestamp_seconds` | Reads of the API's scopes, and when the last good one was. A failed refresh keeps the last good copy. |
+| `tollgate_late_writes_pending` | Late writes held until Pontive answers. |
+| `tollgate_build_info{version, go_version}` | The build. |
+
+Go's runtime and process metrics come with them. Alert on `outcome="error"`, and on `time() - tollgate_scopes_last_refresh_timestamp_seconds` growing past a few refreshes.
+
+**Health.** `/healthz` answers `200` while the process runs. `/readyz` answers `200` once the gRPC port serves the loaded map and, for an MCP endpoint with `api_id`, once the API's scopes have been read; until then tool calls are refused `503`, and Tollgate retries the read with a backoff.
+
+**Logs** are JSON lines on stdout: one per refusal and per failure, with the method, the path without its query, the status, why, the entry, and the caller's `sub` and actor. Never the token, and never a tool's arguments.
+
+**Traces** are sent over OTLP when the standard environment names an endpoint, `OTEL_EXPORTER_OTLP_ENDPOINT` or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`; otherwise Tollgate opens no connection for them. `OTEL_EXPORTER_OTLP_PROTOCOL` is `http/protobuf`, the default, or `grpc`; the exporter reads the rest of the `OTEL_*` variables, headers and TLS included, and `OTEL_SERVICE_NAME` defaults to `tollgate`. Each Check is a span joined to the gateway's `traceparent`, and each request to Pontive a child span that carries the trace on.
+
+**Stopping.** On `SIGTERM` Tollgate stops being ready, stops taking Checks, answers the ones in flight, then drains what they left behind. A second signal stops it at once. The Kubernetes example sleeps 5 seconds in `preStop` first, so the gateway stops sending Checks before Tollgate stops taking them.
+
+## Verifying the image
+
+Each release's image is signed keylessly with [cosign](https://github.com/sigstore/cosign) by the workflow that published it, and carries a SLSA provenance attestation and an SPDX SBOM attestation, both in GitHub's attestation store and in the registry. With the digest from the release notes:
+
+```sh
+IMAGE=ghcr.io/pontivehq/tollgate@sha256:…
+
+cosign verify "$IMAGE" \
+  --certificate-identity https://github.com/pontivehq/pontive-tollgate/.github/workflows/image.yml@refs/heads/main \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+
+gh attestation verify "oci://$IMAGE" --repo pontivehq/pontive-tollgate \
+  --signer-workflow pontivehq/pontive-tollgate/.github/workflows/image.yml
+
+gh attestation verify "oci://$IMAGE" --repo pontivehq/pontive-tollgate \
+  --predicate-type https://spdx.dev/Document/v2.3
+```
+
+The first checks the signature; the second, the provenance: which workflow, repository and commit built the image; the third, the SBOM.
+
+## Releases
+
+Releases are cut by [release-please](https://github.com/googleapis/release-please) from the commits on `main`, and every release is a patch: `v0.1.0`, `v0.1.1`, …. The map's format carries `version: 1`; a change that would break a map is a new version the binary reads beside the old.
 
 ## License
 

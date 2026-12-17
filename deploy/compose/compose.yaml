@@ -1,0 +1,36 @@
+# Envoy in front of a sample upstream, with Tollgate deciding every request.
+#
+#   export PONTIVE_SECRET_KEY=pontive_sk_…   # a decision key of your instance
+#   docker compose -f deploy/compose/compose.yaml up
+#
+# Edit tollgate.yaml for your API first. Envoy listens on localhost:8080;
+# Tollgate's metrics and health are on localhost:9090. Replace the upstream
+# with your service, and pin the images by digest.
+name: tollgate
+
+services:
+  envoy:
+    image: envoyproxy/envoy:v1.40.2@sha256:8de97e654644827d62afdbf7e1d3dc9fee01a8690d410dd1c63a30dc6b6cecbb
+    volumes:
+      - ./envoy.yaml:/etc/envoy/envoy.yaml:ro
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on: [tollgate, upstream]
+
+  tollgate:
+    image: ghcr.io/pontivehq/tollgate:v0.1.0 # x-release-please-version
+    environment:
+      PONTIVE_SECRET_KEY: ${PONTIVE_SECRET_KEY:?set PONTIVE_SECRET_KEY to a decision key of your instance}
+    volumes:
+      - ./tollgate.yaml:/etc/tollgate/tollgate.yaml:ro
+    ports:
+      - "127.0.0.1:9090:9090"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+  # The sample upstream: it echoes the request it received.
+  upstream:
+    image: traefik/whoami:v1.12.0@sha256:c4717a8d1f0134a7444e24f881160e033991f23027c6c5a9a3f8fd22e70d1d44
+    environment:
+      WHOAMI_PORT_NUMBER: "8080"

@@ -1,0 +1,23 @@
+# Tollgate beside your gateway, in the namespace pontive. Edit tollgate.yaml
+# for your API, set the NetworkPolicy's selectors to your gateway's pods,
+# create the secret key's Secret, then apply:
+#
+#   kubectl create namespace pontive
+#   kubectl -n pontive create secret generic tollgate --from-literal=PONTIVE_SECRET_KEY=pontive_sk_…
+#   kubectl apply -k deploy/kubernetes
+#
+# The key is a decision key of your instance. Never commit it.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: pontive
+resources:
+  - deployment.yaml
+  - service.yaml
+  - networkpolicy.yaml
+  - poddisruptionbudget.yaml
+# The map, as a ConfigMap whose name changes with its content, so an edit
+# rolls the pods.
+configMapGenerator:
+  - name: tollgate
+    files:
+      - tollgate.yaml

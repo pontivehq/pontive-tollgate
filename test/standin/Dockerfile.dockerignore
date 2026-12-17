@@ -1,0 +1,6 @@
+# Only what the stand-in image builds from.
+*
+!go.mod
+!go.sum
+!test/standin/
+!test/e2e/

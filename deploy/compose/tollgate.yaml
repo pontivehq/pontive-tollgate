@@ -1,0 +1,31 @@
+# tollgate.yaml: the map for one registered API. Set resource, issuers and
+# api_id to your API's, as the dashboard shows them, and map the routes and
+# tools Pontive decides. See the README for every key.
+version: 1
+resource: https://api.example.com/mcp          # the API's identifier: tokens must carry it in aud
+issuers: [https://example.auth.us.pontive.app] # your instance's issuers
+api_id: api_example                            # its scopes and their tools, read from Pontive
+unmapped: verify                               # verify | deny
+
+mcp:
+  path: /mcp
+  tools:
+    pay_invoice:                                 # checked and charged
+      permission: invoice_pay
+      resource: { type: invoice, id: mcp.tool.arguments.invoice_id }
+      feature: ai_credits
+      quantity: "12"
+      summary: '"Pay invoice " + mcp.tool.arguments.invoice_id'
+    search_docs:                                 # checked, never charged
+      permission: doc_search
+      resource: { type: project, id: mcp.tool.arguments.project_id }
+
+routes:
+  - match: { method: POST, path: "/v1/invoices/{id}/pay" }
+    scopes: [invoices:pay]
+    permission: invoice_pay
+    resource: { type: invoice, id: route.id }
+    feature: ai_credits
+    quantity: "12"
+  - match: { method: GET, path: /v1/invoices }
+    scopes: [invoices:read]

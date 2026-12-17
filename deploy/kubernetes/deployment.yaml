@@ -1,0 +1,98 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tollgate
+  labels:
+    app.kubernetes.io/name: tollgate
+    app.kubernetes.io/part-of: pontive
+spec:
+  # Two or more, with the PodDisruptionBudget: a gateway fails closed when
+  # Tollgate is unreachable.
+  replicas: 2
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: tollgate
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: tollgate
+        app.kubernetes.io/part-of: pontive
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9090"
+        prometheus.io/path: /metrics
+    spec:
+      automountServiceAccountToken: false
+      # The preStop sleep, then Checks in flight, then the drain.
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: tollgate
+      containers:
+        - name: tollgate
+          # Pin the digest a release names: ghcr.io/pontivehq/tollgate@sha256:…
+          image: ghcr.io/pontivehq/tollgate:v0.1.0 # x-release-please-version
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: PONTIVE_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: tollgate
+                  key: PONTIVE_SECRET_KEY
+          ports:
+            - name: grpc
+              containerPort: 9001
+            - name: metrics
+              containerPort: 9090
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: metrics
+            periodSeconds: 5
+            failureThreshold: 2
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            periodSeconds: 10
+            failureThreshold: 3
+          lifecycle:
+            # Keep answering while the endpoints drop the pod, then SIGTERM.
+            preStop:
+              sleep:
+                seconds: 5
+          resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: map
+              mountPath: /etc/tollgate
+              readOnly: true
+      volumes:
+        - name: map
+          configMap:
+            name: tollgate

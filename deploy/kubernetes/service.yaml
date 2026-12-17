@@ -1,0 +1,21 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: tollgate
+  labels:
+    app.kubernetes.io/name: tollgate
+    app.kubernetes.io/part-of: pontive
+spec:
+  selector:
+    app.kubernetes.io/name: tollgate
+  ports:
+    # The gateway's: tollgate.pontive.svc.cluster.local:9001. An Envoy that
+    # is not in a mesh balances gRPC per connection; give it every pod with
+    # a headless Service, clusterIP: None, and a STRICT_DNS cluster.
+    - name: grpc
+      port: 9001
+      targetPort: grpc
+      appProtocol: grpc
+    - name: http-metrics
+      port: 9090
+      targetPort: metrics

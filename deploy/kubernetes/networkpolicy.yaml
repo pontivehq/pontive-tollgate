@@ -1,0 +1,62 @@
+# Only the gateway may call Tollgate: every Check it answers can spend a
+# paid decision, so whoever reaches the port with a token can spend that
+# token's allowance (pontive-spec 58 D1). Set the selectors to your
+# gateway's namespace and pods, and to your Prometheus.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: tollgate
+  labels:
+    app.kubernetes.io/name: tollgate
+    app.kubernetes.io/part-of: pontive
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: tollgate
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: gateway
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: envoy
+      ports:
+        - port: grpc
+          protocol: TCP
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - port: metrics
+          protocol: TCP
+  egress:
+    # DNS.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+    # Pontive over HTTPS: the issuers' keys, the management API and the
+    # decision route. A NetworkPolicy cannot name hosts; a CNI that can,
+    # such as Cilium's or Calico's DNS policies, narrows this to your
+    # issuers, api.<region>.pontive.com and authz.<region>.pontive.com.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16]
+        - ipBlock:
+            cidr: ::/0
+            except: [fc00::/7, fe80::/10]
+      ports:
+        - port: 443
+          protocol: TCP

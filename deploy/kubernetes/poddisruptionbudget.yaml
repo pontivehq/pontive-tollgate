@@ -1,0 +1,12 @@
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: tollgate
+  labels:
+    app.kubernetes.io/name: tollgate
+    app.kubernetes.io/part-of: pontive
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: tollgate

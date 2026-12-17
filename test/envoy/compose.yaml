@@ -1,0 +1,30 @@
+# The Envoy job's additions to deploy/compose/compose.yaml, the example it
+# tests: Tollgate built from this commit, the stand-in Pontive, and the
+# test maps. Paths are relative to deploy/compose, the first file's.
+#
+#   export PONTIVE_SECRET_KEY=pontive_sk_us_e2e E2E_UNMAPPED=verify
+#   docker compose -f deploy/compose/compose.yaml -f test/envoy/compose.yaml up --build --wait
+services:
+  tollgate:
+    image: tollgate:e2e
+    build:
+      context: ../..
+    environment:
+      PONTIVE_MANAGEMENT_URL: http://standin:8080
+      TOLLGATE_MAP: /etc/tollgate/test/${E2E_UNMAPPED:-verify}.yaml
+    volumes:
+      - ../../test/envoy:/etc/tollgate/test:ro
+    depends_on: [standin]
+
+  standin:
+    image: tollgate-standin:e2e
+    build:
+      context: ../..
+      dockerfile: test/standin/Dockerfile
+    environment:
+      ISSUER: http://standin:8080
+      AUDIENCE: https://api.acme.test/mcp
+      SECRET_KEY: ${PONTIVE_SECRET_KEY}
+      API_ID: api_e2e
+    ports:
+      - "127.0.0.1:18080:8080"
