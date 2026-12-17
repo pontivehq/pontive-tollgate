@@ -1,4 +1,4 @@
-module github.com/pontivehq/pontive-tollgate
+module github.com/pontivehq/tollgate
 
 go 1.26.0
 

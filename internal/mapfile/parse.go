@@ -13,7 +13,7 @@ import (
 	"github.com/pontivehq/pontive-go/resourceserver"
 	"go.yaml.in/yaml/v3"
 
-	"github.com/pontivehq/pontive-tollgate/internal/expr"
+	"github.com/pontivehq/tollgate/internal/expr"
 )
 
 // parser walks the YAML node tree, so every error can name its line, and

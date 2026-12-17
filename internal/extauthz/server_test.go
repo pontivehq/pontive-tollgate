@@ -17,7 +17,7 @@ import (
 	authv3 "github.com/envoyproxy/go-control-plane/envoy/service/auth/v3"
 	"google.golang.org/grpc/codes"
 
-	"github.com/pontivehq/pontive-tollgate/internal/mapfile"
+	"github.com/pontivehq/tollgate/internal/mapfile"
 )
 
 const (

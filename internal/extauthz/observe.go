@@ -23,8 +23,8 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 
-	"github.com/pontivehq/pontive-tollgate/internal/mapfile"
-	"github.com/pontivehq/pontive-tollgate/internal/observe"
+	"github.com/pontivehq/tollgate/internal/mapfile"
+	"github.com/pontivehq/tollgate/internal/observe"
 )
 
 // headerDecision is the decision an allow names on the upstream request:

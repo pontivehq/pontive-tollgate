@@ -6,7 +6,7 @@ import (
 
 	authv3 "github.com/envoyproxy/go-control-plane/envoy/service/auth/v3"
 
-	"github.com/pontivehq/pontive-tollgate/internal/mapfile"
+	"github.com/pontivehq/tollgate/internal/mapfile"
 )
 
 // partialBodyHeader is set by Envoy on a Check whose body it cut at

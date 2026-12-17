@@ -223,13 +223,13 @@ Each release's image is signed keylessly with [cosign](https://github.com/sigsto
 IMAGE=ghcr.io/pontivehq/tollgate@sha256:…
 
 cosign verify "$IMAGE" \
-  --certificate-identity https://github.com/pontivehq/pontive-tollgate/.github/workflows/image.yml@refs/heads/main \
+  --certificate-identity https://github.com/pontivehq/tollgate/.github/workflows/image.yml@refs/heads/main \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 
-gh attestation verify "oci://$IMAGE" --repo pontivehq/pontive-tollgate \
-  --signer-workflow pontivehq/pontive-tollgate/.github/workflows/image.yml
+gh attestation verify "oci://$IMAGE" --repo pontivehq/tollgate \
+  --signer-workflow pontivehq/tollgate/.github/workflows/image.yml
 
-gh attestation verify "oci://$IMAGE" --repo pontivehq/pontive-tollgate \
+gh attestation verify "oci://$IMAGE" --repo pontivehq/tollgate \
   --predicate-type https://spdx.dev/Document/v2.3
 ```
 

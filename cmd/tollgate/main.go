@@ -34,9 +34,9 @@ import (
 	"github.com/pontivehq/pontive-go/management"
 	"google.golang.org/grpc"
 
-	"github.com/pontivehq/pontive-tollgate/internal/extauthz"
-	"github.com/pontivehq/pontive-tollgate/internal/mapfile"
-	"github.com/pontivehq/pontive-tollgate/internal/observe"
+	"github.com/pontivehq/tollgate/internal/extauthz"
+	"github.com/pontivehq/tollgate/internal/mapfile"
+	"github.com/pontivehq/tollgate/internal/observe"
 )
 
 // version is the release, set at build: -ldflags "-X main.version=0.1.0".

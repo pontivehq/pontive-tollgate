@@ -28,8 +28,8 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/status"
 
-	"github.com/pontivehq/pontive-tollgate/internal/mapfile"
-	"github.com/pontivehq/pontive-tollgate/internal/observe"
+	"github.com/pontivehq/tollgate/internal/mapfile"
+	"github.com/pontivehq/tollgate/internal/observe"
 )
 
 // DefaultMaxBodyBytes bounds the MCP body Tollgate reads: 1 MiB, the limit
@@ -85,7 +85,7 @@ func New(m *mapfile.Map, opts Options) (*Server, error) {
 	if tp == nil {
 		tp = noop.NewTracerProvider()
 	}
-	tracer := tp.Tracer("github.com/pontivehq/pontive-tollgate")
+	tracer := tp.Tracer("github.com/pontivehq/tollgate")
 	client := httpClient(opts.HTTPClient, m, opts.Metrics, tracer)
 	cfg := resourceserver.Config{
 		Issuers:       m.Issuers,

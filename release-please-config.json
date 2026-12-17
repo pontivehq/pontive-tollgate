@@ -7,7 +7,7 @@
   "bump-minor-pre-major": true,
   "packages": {
     ".": {
-      "package-name": "pontive-tollgate",
+      "package-name": "tollgate",
       "changelog-path": "CHANGELOG.md",
       "initial-version": "0.1.0",
       "extra-files": [

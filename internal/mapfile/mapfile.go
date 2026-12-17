@@ -14,7 +14,7 @@ import (
 
 	"github.com/pontivehq/pontive-go/resourceserver"
 
-	"github.com/pontivehq/pontive-tollgate/internal/expr"
+	"github.com/pontivehq/tollgate/internal/expr"
 )
 
 // Version is the map format this build reads.

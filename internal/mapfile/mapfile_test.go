@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/pontivehq/pontive-tollgate/internal/expr"
+	"github.com/pontivehq/tollgate/internal/expr"
 )
 
 func TestLoadTheExample(t *testing.T) {

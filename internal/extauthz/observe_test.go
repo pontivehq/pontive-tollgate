@@ -14,8 +14,8 @@ import (
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"google.golang.org/grpc/metadata"
 
-	"github.com/pontivehq/pontive-tollgate/internal/mapfile"
-	"github.com/pontivehq/pontive-tollgate/internal/observe"
+	"github.com/pontivehq/tollgate/internal/mapfile"
+	"github.com/pontivehq/tollgate/internal/observe"
 )
 
 // observed is a fixture whose server counts and traces.
