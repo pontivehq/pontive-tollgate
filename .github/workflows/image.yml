@@ -1,0 +1,165 @@
+name: image
+
+# Tollgate's image for a release (pontive-spec 58 D15): built from the
+# release's tag for linux/amd64 and linux/arm64, pushed to
+# ghcr.io/pontivehq/tollgate as vX.Y.Z and the moving vX.Y with the
+# workflow's own token, signed keylessly with cosign through GitHub's OIDC,
+# its provenance and SBOM attested, and its digest named in the release
+# notes.
+#
+# The release workflow calls it when release-please creates a release.
+# Dispatch it with a release's tag to sign and attest that release's image
+# again, or to publish it if the release workflow did not; a version
+# already published is never rebuilt.
+#
+# The org allows GitHub-owned actions only: docker buildx runs in `run:`
+# steps, and cosign and syft are downloaded at pinned versions and checked
+# against their published sha256.
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: The release's tag, vX.Y.Z
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The release's tag, vX.Y.Z
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/pontivehq/tollgate
+  TAG: ${{ inputs.tag }}
+  # https://github.com/sigstore/cosign/releases/tag/v3.1.6, cosign_checksums.txt
+  COSIGN_VERSION: v3.1.6
+  COSIGN_SHA256: 318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6
+  # https://github.com/anchore/syft/releases/tag/v1.58.0, syft_1.58.0_checksums.txt
+  SYFT_VERSION: 1.58.0
+  SYFT_SHA256: 8bf6b1b9f1cd0b9eaca595f8f4b45f5d2815850a5b0f78d31fac0023772d24e8
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: image-${{ inputs.tag }}
+      cancel-in-progress: false
+    permissions:
+      contents: write # the digest in the release notes
+      packages: write # the push to GHCR, with the workflow's token
+      id-token: write # keyless signing and attestations, through GitHub's OIDC
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - name: The tag is a release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::$TAG is not a release tag, vX.Y.Z"
+            exit 1
+          fi
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag }}
+          persist-credentials: false
+
+      - name: cosign and syft, checked against their published sha256
+        run: |
+          bin="$RUNNER_TEMP/bin"
+          mkdir -p "$bin"
+          curl -fsSL --retry 3 -o "$bin/cosign" \
+            "https://github.com/sigstore/cosign/releases/download/$COSIGN_VERSION/cosign-linux-amd64"
+          echo "$COSIGN_SHA256  $bin/cosign" | sha256sum --check --strict -
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/syft.tar.gz" \
+            "https://github.com/anchore/syft/releases/download/v$SYFT_VERSION/syft_${SYFT_VERSION}_linux_amd64.tar.gz"
+          echo "$SYFT_SHA256  $RUNNER_TEMP/syft.tar.gz" | sha256sum --check --strict -
+          tar -xzf "$RUNNER_TEMP/syft.tar.gz" -C "$bin" syft
+          chmod +x "$bin/cosign" "$bin/syft"
+          echo "$bin" >> "$GITHUB_PATH"
+
+      - name: Sign in to GHCR with the workflow's token
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: echo "$GITHUB_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+
+      - name: Build and push for linux/amd64 and linux/arm64
+        id: push
+        run: |
+          version="${TAG#v}"
+          if digest=$(docker buildx imagetools inspect "$IMAGE:$TAG" --format '{{json .Manifest.Digest}}' 2>/dev/null) && [ -n "$digest" ]; then
+            digest=$(jq -r . <<<"$digest")
+            echo "::notice::$IMAGE:$TAG is already published, at $digest: it is signed and attested again, not rebuilt"
+          else
+            docker buildx create --name tollgate --driver docker-container --use
+            docker buildx build --platform linux/amd64,linux/arm64 \
+              --build-arg VERSION="$version" --build-arg REVISION="$(git rev-parse HEAD)" \
+              --annotation "index:org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+              --annotation "index:org.opencontainers.image.description=Pontive's external authorization service for Envoy, Istio and agentgateway" \
+              --annotation "index:org.opencontainers.image.licenses=MIT" \
+              --annotation "index:org.opencontainers.image.version=$version" \
+              --provenance=false --sbom=false \
+              --tag "$IMAGE:$TAG" --tag "$IMAGE:v${version%.*}" \
+              --metadata-file "$RUNNER_TEMP/build.json" --push .
+            digest=$(jq -r '."containerimage.digest"' "$RUNNER_TEMP/build.json")
+          fi
+          if ! [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::no digest for $IMAGE:$TAG: $digest"
+            exit 1
+          fi
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Sign by digest with cosign, keyless
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: cosign sign --yes --recursive "$IMAGE@$DIGEST"
+
+      - name: The SBOM
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: syft scan "registry:$IMAGE@$DIGEST" --platform linux/amd64 --output "spdx-json=$RUNNER_TEMP/sbom.spdx.json"
+
+      - name: Attest the provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+
+      # actions/attest is what actions/attest-sbom now runs; attest-sbom is
+      # deprecated in its favour.
+      - name: Attest the SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          sbom-path: ${{ runner.temp }}/sbom.spdx.json
+          push-to-registry: true
+
+      - name: The digest in the release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          notes=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body)
+          if ! grep -qF "$DIGEST" <<<"$notes"; then
+            {
+              printf '%s\n\n### Image\n\n' "$notes"
+              printf '```\n%s:%s\n%s@%s\n```\n\n' "$IMAGE" "$TAG" "$IMAGE" "$DIGEST"
+              printf 'Pin the digest. Verify the signature and the attestations as the README says.\n'
+            } > "$RUNNER_TEMP/notes.md"
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file "$RUNNER_TEMP/notes.md"
+          fi
+          {
+            echo "### $IMAGE:$TAG"
+            echo
+            echo "\`$IMAGE@$DIGEST\`"
+          } >> "$GITHUB_STEP_SUMMARY"

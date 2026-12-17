@@ -1,6 +1,7 @@
 version: 2
 updates:
-  # The module's dependencies: pontive-go, Envoy's protos, gRPC, CEL, YAML.
+  # The module's dependencies: pontive-go, Envoy's protos, gRPC, CEL, YAML,
+  # Prometheus and OpenTelemetry.
   - package-ecosystem: gomod
     directory: /
     schedule:
@@ -8,5 +9,15 @@ updates:
   # The workflows' actions, pinned to commit SHAs.
   - package-ecosystem: github-actions
     directory: /
+    schedule:
+      interval: weekly
+  # The images' base images, pinned by digest.
+  - package-ecosystem: docker
+    directories: [/, /test/standin]
+    schedule:
+      interval: weekly
+  # The Compose example's Envoy and upstream.
+  - package-ecosystem: docker-compose
+    directory: /deploy/compose
     schedule:
       interval: weekly

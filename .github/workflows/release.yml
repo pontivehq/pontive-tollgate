@@ -3,8 +3,13 @@ name: release
 # release-please, run with its CLI (the org allows GitHub-owned actions only):
 # a push to main opens or updates the release PR; merging that PR tags the
 # release (a plain vX.Y.Z) and creates the GitHub release. Releases are patch
-# bumps only (release-please-config.json). The image is published by a later
-# workflow.
+# bumps only (release-please-config.json).
+#
+# A release created by this run, and only that, publishes its image: the
+# image workflow is called with the new tag. It is called from here rather
+# than run on the release event, because a release created with the
+# workflow's own token raises no event, and this way the image follows
+# whichever token created the release.
 
 on:
   push:
@@ -24,6 +29,8 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
     env:
       # A token that may open pull requests: RELEASE_PLEASE_TOKEN when the
       # repository has one, else the workflow's own, which needs "Allow GitHub
@@ -36,7 +43,35 @@ jobs:
           persist-credentials: false
 
       - name: Create the GitHub release for a merged release PR
-        run: npx --yes "$RELEASE_PLEASE" github-release --token="$GITHUB_TOKEN" --repo-url="$GITHUB_REPOSITORY"
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          releases() { gh release list --repo "$GITHUB_REPOSITORY" --limit 200 --json tagName --jq '.[].tagName' | sort; }
+          before=$(releases)
+          npx --yes "$RELEASE_PLEASE" github-release --token="$GITHUB_TOKEN" --repo-url="$GITHUB_REPOSITORY"
+          created=$(comm -13 <(echo "$before") <(releases))
+          if [ "$(wc -w <<<"$created")" -gt 1 ]; then
+            echo "::error::release-please created more than one release: $created"
+            exit 1
+          fi
+          if [ -n "$created" ]; then
+            echo "::notice::release-please created the release $created"
+            echo "tag=$created" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Open or update the release PR
         run: npx --yes "$RELEASE_PLEASE" release-pr --token="$GITHUB_TOKEN" --repo-url="$GITHUB_REPOSITORY"
+
+  image:
+    needs: release-please
+    if: needs.release-please.outputs.tag != ''
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    uses: ./.github/workflows/image.yml
+    with:
+      tag: ${{ needs.release-please.outputs.tag }}
