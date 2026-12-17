@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.3](https://github.com/pontivehq/tollgate/compare/v0.1.2...v0.1.3) (2026-12-17)
+
+
+### Features
+
+* TLS and optional mTLS on the gRPC port, the certificate reloaded when its files change ([27104b6](https://github.com/pontivehq/tollgate/commit/27104b65b8d4bf31183d7e0ff3fac21570a318d2))
+
 ## [0.1.2](https://github.com/pontivehq/tollgate/compare/v0.1.1...v0.1.2) (2026-12-17)
 
 
