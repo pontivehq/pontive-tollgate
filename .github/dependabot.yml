@@ -1,0 +1,12 @@
+version: 2
+updates:
+  # The module's dependencies: pontive-go, Envoy's protos, gRPC, CEL, YAML.
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+  # The workflows' actions, pinned to commit SHAs.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

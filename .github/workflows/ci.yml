@@ -1,0 +1,74 @@
+name: ci
+
+# Format, vet, lint, the tests with the race detector and govulncheck, on the
+# two latest Go releases. One job, so the required status check is exactly
+# `check`.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  GOLANGCI_LINT: github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
+  GOVULNCHECK: golang.org/x/vuln/cmd/govulncheck@v1.10.0
+  GOWORK: "off"
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Go (previous release)
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: oldstable
+          cache-dependency-path: go.sum
+
+      - name: Tests on the previous release
+        run: |
+          go version
+          go test -race ./...
+
+      - name: Go (latest release)
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache-dependency-path: go.sum
+
+      - name: Format
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "::error::gofmt would change: $unformatted"
+            exit 1
+          fi
+
+      - name: Modules are tidy
+        run: go mod tidy -diff
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Lint
+        run: |
+          go install "$GOLANGCI_LINT"
+          golangci-lint run ./...
+
+      - name: Tests on the latest release
+        run: |
+          go version
+          go test -race ./...
+
+      - name: The map example checks
+        run: go run ./cmd/tollgate -check -map internal/mapfile/testdata/tollgate.yaml
+
+      - name: Vulnerabilities
+        run: go run "$GOVULNCHECK" ./...
