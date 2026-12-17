@@ -631,6 +631,140 @@ func TestConsumeBusy(t *testing.T) {
 	}
 }
 
+// timedCheck is a Check with no deadline, as agentgateway sends it, and how
+// long it took.
+func timedCheck(t *testing.T, f *fixture, req *authv3.CheckRequest) (*authv3.CheckResponse, time.Duration) {
+	t.Helper()
+	start := time.Now()
+	resp, err := f.srv.Check(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp, time.Since(start)
+}
+
+// A Check the gateway sends no deadline with, as agentgateway sends none,
+// is answered within the decision timeout, the gateway's own (D12): a
+// consume_busy Retry-After that would end past it is not waited for but
+// answered, 429 with the Retry-After, and no retry is sent once it is.
+func TestNoDeadline(t *testing.T) {
+	f := newFixture(t, "verify")
+	headers := f.bearer(t, delegated())
+	headers["idempotency-key"] = "k1"
+	headers["mcp-session-id"] = "s1"
+	f.pontive.answers(func(map[string]any) fakeAnswer { return busy("5") }, nil, nil)
+
+	resp, took := timedCheck(t, f, checkRequest("POST", "/v1/invoices/inv_1/pay", headers, ""))
+	d := denied(t, resp, http.StatusTooManyRequests)
+	if errorCode(t, d) != "consume_busy" || headerValue(d.GetHeaders(), "retry-after") != "5" {
+		t.Errorf("answer %v %s", d.GetHeaders(), d.GetBody())
+	}
+	if took >= DefaultDecisionTimeout-answerMargin {
+		t.Errorf("answered in %v; want within %v", took, DefaultDecisionTimeout-answerMargin)
+	}
+	resp, took = timedCheck(t, f, checkRequest("POST", "/mcp", headers, toolCall(1, "pay_invoice", `{"invoice_id":"INV-1"}`)))
+	if got, want := toolText(t, denied(t, resp, http.StatusOK)), `The tool "pay_invoice" was not run: Pontive is busy (consume_busy); make the same call again shortly.`; got != want {
+		t.Errorf("tool error %q", got)
+	}
+	if took >= DefaultDecisionTimeout-answerMargin {
+		t.Errorf("answered in %v", took)
+	}
+	if n := len(f.pontive.recorded("/v1/decisions")); n != 2 {
+		t.Errorf("%d decisions; want one per Check, no retry", n)
+	}
+}
+
+// A retry starts only when its wait and an attempt both end before the
+// deadline; then the busy answer is the gateway's, and nothing is still
+// being sent to Pontive after it.
+func TestBusyRetriesEndInTime(t *testing.T) {
+	is := newIssuer(t)
+	timeout := 1500 * time.Millisecond
+	f := newFixtureFor(t, is, fmt.Sprintf(testMap, is.url, "verify"), &Options{DecisionTimeout: timeout})
+	headers := f.bearer(t, delegated())
+	headers["idempotency-key"] = "k1"
+	f.pontive.answers(func(map[string]any) fakeAnswer { return busy("1") }, nil, nil)
+
+	resp, took := timedCheck(t, f, checkRequest("POST", "/v1/invoices/inv_1/pay", headers, ""))
+	d := denied(t, resp, http.StatusTooManyRequests)
+	if headerValue(d.GetHeaders(), "retry-after") != "1" {
+		t.Errorf("headers %v", d.GetHeaders())
+	}
+	// Asked at once, then after a second; a second wait would end past the
+	// deadline, so it was answered then.
+	if took < time.Second || took >= timeout-answerMargin {
+		t.Errorf("answered in %v; want after the one retry, within %v", took, timeout-answerMargin)
+	}
+	if n := len(f.pontive.recorded("/v1/decisions")); n != 2 {
+		t.Errorf("%d decisions; want 2", n)
+	}
+	time.Sleep(1200 * time.Millisecond)
+	if n := len(f.pontive.recorded("/v1/decisions")); n != 2 {
+		t.Errorf("%d decisions after the answer; want 2", n)
+	}
+
+	// A retry the deadline cuts short is answered as the busy answer before
+	// it, not as Pontive unavailable.
+	n := 0
+	f.pontive.answers(func(body map[string]any) fakeAnswer {
+		n++
+		if n == 1 {
+			return busy("0")
+		}
+		time.Sleep(timeout)
+		return fakeAnswer{body: allowedDecision(body, false)}
+	}, nil, nil)
+	resp, took = timedCheck(t, f, checkRequest("POST", "/v1/invoices/inv_1/pay", headers, ""))
+	if errorCode(t, denied(t, resp, http.StatusTooManyRequests)) != "consume_busy" {
+		t.Errorf("answer %s", resp.GetDeniedResponse().GetBody())
+	}
+	if took >= timeout {
+		t.Errorf("answered in %v", took)
+	}
+}
+
+// With no deadline from the gateway, a Pontive that does not answer is
+// answered as unavailable within the decision timeout: the decision and the
+// action check on AuthZEN alike (D12).
+func TestNoDeadlineSlowPontive(t *testing.T) {
+	is := newIssuer(t)
+	timeout := 400 * time.Millisecond
+	f := newFixtureFor(t, is, fmt.Sprintf(testMap, is.url, "verify"), &Options{DecisionTimeout: timeout})
+	slow := func(body map[string]any) fakeAnswer {
+		time.Sleep(2 * timeout)
+		return fakeAnswer{body: allowedDecision(body, false)}
+	}
+	f.pontive.answers(slow, func(map[string]any) fakeAnswer {
+		time.Sleep(2 * timeout)
+		return fakeAnswer{body: map[string]any{"decision": true}}
+	}, nil)
+	headers := f.bearer(t, delegated())
+	headers["idempotency-key"] = "k1"
+	headers["mcp-session-id"] = "s1"
+	for _, c := range []struct {
+		name string
+		req  *authv3.CheckRequest
+	}{
+		{"a decision on a route", checkRequest("POST", "/v1/invoices/inv_1/pay", headers, "")},
+		{"an action check on a route", checkRequest("GET", "/v1/invoices/inv_9", headers, "")},
+		{"a decision on MCP", checkRequest("POST", "/mcp", headers, toolCall(1, "pay_invoice", `{"invoice_id":"INV-1"}`))},
+		{"an action check on MCP", checkRequest("POST", "/mcp", headers, toolCall(2, "get_invoice", `{"invoice_id":"INV-1"}`))},
+	} {
+		resp, took := timedCheck(t, f, c.req)
+		if took >= timeout {
+			t.Errorf("%s: answered in %v; want within %v", c.name, took, timeout)
+		}
+		d := resp.GetDeniedResponse()
+		if d == nil {
+			t.Errorf("%s: allowed", c.name)
+			continue
+		}
+		if !strings.Contains(d.GetBody(), "authorization_unavailable") {
+			t.Errorf("%s: answer %d %s", c.name, d.GetStatus().GetCode(), d.GetBody())
+		}
+	}
+}
+
 // Billing unreachable after authorization allowed (D12): a feature last
 // seen on_unavailable allow for the payer lets the call through, and its
 // usage is written once billing answers, counted by LateWritesPending and

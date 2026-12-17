@@ -27,27 +27,29 @@ func TestFlags(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.mapPath != "tollgate.yaml" || c.listen != ":9001" || c.metricsListen != ":9090" || c.maxBodyBytes != 1<<20 || c.managementURL != "" {
+	if c.mapPath != "tollgate.yaml" || c.listen != ":9001" || c.metricsListen != ":9090" || c.maxBodyBytes != 1<<20 || c.managementURL != "" ||
+		c.decisionTimeout != 3*time.Second {
 		t.Errorf("defaults: %+v", c)
 	}
 
 	c, err = parseFlags(nil, env(map[string]string{
 		envMap: "/etc/tollgate/map.yaml", envListen: ":7000", envMetricsListen: ":7001", envMaxBodyBytes: "2048",
-		"PONTIVE_MANAGEMENT_URL": "https://api.eu.pontive.com",
+		"PONTIVE_MANAGEMENT_URL": "https://api.eu.pontive.com", envDecisionTimeout: "5s",
 	}))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if c.mapPath != "/etc/tollgate/map.yaml" || c.listen != ":7000" || c.metricsListen != ":7001" || c.maxBodyBytes != 2048 ||
-		c.managementURL != "https://api.eu.pontive.com" {
+		c.managementURL != "https://api.eu.pontive.com" || c.decisionTimeout != 5*time.Second {
 		t.Errorf("from the environment: %+v", c)
 	}
 
-	c, err = parseFlags([]string{"-map", "a.yaml", "-listen", ":1", "-check"}, env(map[string]string{envMap: "b.yaml"}))
+	c, err = parseFlags([]string{"-map", "a.yaml", "-listen", ":1", "-decision-timeout", "1500ms", "-check"},
+		env(map[string]string{envMap: "b.yaml", envDecisionTimeout: "5s"}))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.mapPath != "a.yaml" || c.listen != ":1" || !c.check {
+	if c.mapPath != "a.yaml" || c.listen != ":1" || c.decisionTimeout != 1500*time.Millisecond || !c.check {
 		t.Errorf("a flag wins: %+v", c)
 	}
 
@@ -57,6 +59,9 @@ func TestFlags(t *testing.T) {
 	}{
 		{nil, map[string]string{envMaxBodyBytes: "lots"}},
 		{[]string{"-max-body-bytes", "0"}, nil},
+		{nil, map[string]string{envDecisionTimeout: "3"}},
+		{nil, map[string]string{envDecisionTimeout: "-1s"}},
+		{[]string{"-decision-timeout", "0s"}, nil},
 		{[]string{"extra"}, nil},
 		{[]string{"-secret-key", "x"}, nil},
 	} {

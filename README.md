@@ -49,7 +49,7 @@ The token is forwarded unchanged. The same values go into the gateway's dynamic 
 
 ### Refusals
 
-A refusal carries the status, headers and body the SDKs answer with: `403 insufficient_permission` for a permission not held, `403 approval_required` with the approval's id, URL and `Retry-After`, `402` with the limit for a limit reached, `429` with `Retry-After` when billing stays busy, `422 idempotency_key_reused` or `idempotency_key_exhausted`, `400 transaction_id_required`, and `503 authorization_unavailable` or `entitlement_unavailable` when Pontive does not answer. Nothing is let through that Pontive did not decide.
+A refusal carries the status, headers and body the SDKs answer with: `403 insufficient_permission` for a permission not held, `403 approval_required` with the approval's id, URL and `Retry-After`, `402` with the limit for a limit reached, `429` with `Retry-After` when billing stays busy past the gateway's timeout, `422 idempotency_key_reused` or `idempotency_key_exhausted`, `400 transaction_id_required`, and `503 authorization_unavailable` or `entitlement_unavailable` when Pontive does not answer. Nothing is let through that Pontive did not decide.
 
 On the MCP path, as the SDKs' MCP adapters answer, every refusal but a `401` and a `403 insufficient_scope`, which the client acts on, is a `200` JSON-RPC result with `isError: true` and the SDKs' text, so the model reads why its tool was not run: `The tool "pay_invoice" was not run: the agent does not hold the permission.` The gateway passes it to the client as it does any denial. An issuer's key set that cannot be read is still an HTTP `503`: the token was not verified, and no tool call was read.
 
@@ -173,6 +173,7 @@ PONTIVE_SECRET_KEY=pontive_sk_… go run ./cmd/tollgate -map tollgate.yaml
 | `-metrics-listen` | `TOLLGATE_METRICS_LISTEN` | `:9090`: `/metrics`, `/healthz` and `/readyz` |
 | `-management-url` | `PONTIVE_MANAGEMENT_URL` | the region the secret key names |
 | `-max-body-bytes` | `TOLLGATE_MAX_BODY_BYTES` | 1 MiB |
+| `-decision-timeout` | `TOLLGATE_DECISION_TIMEOUT` | `3s`: the deadline of a Check the gateway sends none with, such as agentgateway's |
 | `-check` | | check the map, then exit |
 | `-version` | | print the version, then exit |
 
@@ -215,6 +216,8 @@ spec:
   provider: { name: pontive }
   rules: [{}]
 ```
+
+Envoy and Istio send their timeout with each Check, and Tollgate answers within it: every call to Pontive, and every retry of a decision billing answered busy, ends 100 ms before it, so the gateway gets Tollgate's answer, such as `429` with `Retry-After`, rather than its own failure. agentgateway sends none: give its `extAuthz` policy a 3 s `requestTimeout`, and set `-decision-timeout` to the same.
 
 Tollgate's gRPC port is for the gateway alone: every Check it answers can spend a paid decision. Keep other callers out of it.
 

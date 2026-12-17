@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 
 	authv3 "github.com/envoyproxy/go-control-plane/envoy/service/auth/v3"
 	pontive "github.com/pontivehq/pontive-go"
@@ -39,6 +40,10 @@ import (
 // the gateway guides set (pontive-spec 58 D6).
 const DefaultMaxBodyBytes = 1 << 20
 
+// DefaultDecisionTimeout is the deadline of a Check the gateway sends none
+// with: 3 seconds, the timeout the gateway guides set (pontive-spec 58 D12).
+const DefaultDecisionTimeout = 3 * time.Second
+
 // Options configure a Server beyond its map.
 type Options struct {
 	// SecretKey is the decision key, from PONTIVE_SECRET_KEY, never the
@@ -50,6 +55,14 @@ type Options struct {
 	ManagementURL string
 	// MaxBodyBytes bounds the MCP body; DefaultMaxBodyBytes when zero.
 	MaxBodyBytes int64
+	// DecisionTimeout is the deadline of a Check the gateway sends none
+	// with, as agentgateway sends none: set it to the gateway's own timeout
+	// for Tollgate's answer. Tollgate answers within it, every call to
+	// Pontive and every consume_busy retry ending answerMargin before it, so
+	// the gateway gets Tollgate's answer rather than its own failure. A
+	// Check with a deadline is bounded by that one instead.
+	// DefaultDecisionTimeout when zero.
+	DecisionTimeout time.Duration
 	// HTTPClient makes every request to Pontive: the issuers' keys, the
 	// API's scopes, checks and decisions. Each is counted and traced. Default:
 	// a client with a 10-second timeout.
@@ -71,6 +84,8 @@ type Server struct {
 	rs      *resourceserver.ResourceServer
 	logger  *slog.Logger
 	maxBody int64
+	// timeout is the deadline of a Check that has none.
+	timeout time.Duration
 	// d decides the map's entries with Pontive; nil for a map whose entries
 	// need only the token.
 	d *decider
@@ -139,7 +154,14 @@ func New(m *mapfile.Map, opts Options) (*Server, error) {
 	if maxBody <= 0 {
 		maxBody = DefaultMaxBodyBytes
 	}
-	return &Server{m: m, rs: rs, logger: logger, maxBody: maxBody, d: d, client: client, metrics: opts.Metrics, tracer: tracer}, nil
+	timeout := opts.DecisionTimeout
+	if timeout <= 0 {
+		timeout = DefaultDecisionTimeout
+	}
+	return &Server{
+		m: m, rs: rs, logger: logger, maxBody: maxBody, timeout: timeout, d: d,
+		client: client, metrics: opts.Metrics, tracer: tracer,
+	}, nil
 }
 
 // Register registers the server's Authorization service.
@@ -164,12 +186,26 @@ func (s *Server) Prime(ctx context.Context) error {
 func (s *Server) Check(ctx context.Context, req *authv3.CheckRequest) (*authv3.CheckResponse, error) {
 	r := readRequest(req)
 	ctx, done := s.observe(ctx, r)
+	ctx, cancel := s.inTime(ctx)
+	defer cancel()
 	resp, err := s.check(ctx, r)
 	done(resp, err)
 	if err != nil {
 		return nil, status.FromContextError(err).Err()
 	}
 	return resp, nil
+}
+
+// inTime is a Check's ctx with a deadline: the gateway's, else the decision
+// timeout's. A gateway that sends none, as agentgateway sends none, still
+// stops waiting at its own timeout; without one here, a consume_busy
+// Retry-After would be waited out after it had, and a retry sent to
+// Pontive for a call the gateway already refused.
+func (s *Server) inTime(ctx context.Context) (context.Context, context.CancelFunc) {
+	if _, ok := ctx.Deadline(); ok {
+		return context.WithCancel(ctx)
+	}
+	return context.WithTimeout(ctx, s.timeout)
 }
 
 // check answers one request, or returns ctx's error.
@@ -204,7 +240,10 @@ func (s *Server) public(r *request) bool {
 // verify verifies the request's token, with a route's scopes. A refusal is
 // its answer; err is ctx's.
 func (s *Server) verify(ctx context.Context, r *request, scopes []string) (*resourceserver.Principal, *authv3.CheckResponse, error) {
-	p, err := s.rs.VerifyAuthorization(ctx, r.get("Authorization"), resourceserver.BearerOptions{Scopes: scopes})
+	// The issuer's keys may be fetched: in time for the answer.
+	callCtx, cancel := answerInTime(ctx)
+	p, err := s.rs.VerifyAuthorization(callCtx, r.get("Authorization"), resourceserver.BearerOptions{Scopes: scopes})
+	cancel()
 	if err == nil {
 		return p, nil, nil
 	}
@@ -390,7 +429,10 @@ func (s *Server) gateTool(ctx context.Context, p *resourceserver.Principal, name
 	if s.m.MCP.Tools[name] == nil && s.m.Unmapped == mapfile.UnmappedDeny {
 		return false, &refusal{err: s.unmappedTool(name), reason: resourceserver.CodeInsufficientScope, http: true, why: "unmapped tool"}, nil
 	}
-	if _, err := s.rs.ScopesByTool(ctx); err != nil {
+	scopesCtx, cancel := answerInTime(ctx)
+	_, err = s.rs.ScopesByTool(scopesCtx)
+	cancel()
+	if err != nil {
 		if ctx.Err() != nil {
 			return false, nil, ctx.Err()
 		}

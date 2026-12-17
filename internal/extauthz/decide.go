@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	mrand "math/rand/v2"
 	"net/http"
 	"strings"
 	"time"
@@ -56,7 +57,9 @@ func newDecider(credential pontive.Credential, managementURL string, client *htt
 	if err != nil {
 		return nil, err
 	}
-	d, err := decisions.New(decisions.Config{Management: api, Logger: logger, OnError: late.failed})
+	// consume_busy is retried by consume, not by the decisions client, so
+	// that no retry is started that would end past the gateway's deadline.
+	d, err := decisions.New(decisions.Config{Management: api, Logger: logger, OnError: late.failed, BusyTimeout: -1})
 	if err != nil {
 		return nil, err
 	}
@@ -136,7 +139,7 @@ func (s *Server) decide(ctx context.Context, r *request, p *resourceserver.Princ
 		Approval:      decisionApproval(c, in),
 	}
 	callCtx, cancel := answerInTime(ctx)
-	d, err := s.d.decisions.RequireAndConsume(callCtx, p, req)
+	d, err := s.d.consume(callCtx, p, req)
 	cancel()
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
@@ -159,6 +162,58 @@ func (s *Server) decide(ctx context.Context, r *request, p *resourceserver.Princ
 		txn = d.TransactionID
 	}
 	return allow(r, p, &decided{outcome: outcome, transactionID: txn}), nil
+}
+
+// consume asks Pontive for a paid call's decision, and retries one answered
+// consume_busy with the same request after its Retry-After, while ctx's
+// deadline allows: a retry starts only when its wait and an attempt as long
+// as the last one both end before the deadline. Otherwise the busy answer
+// is the gateway's, 429 with its Retry-After, and nothing Tollgate sent is
+// still running, and maybe charging, once the gateway has its answer. A
+// retry the deadline cuts short is answered as the busy answer before it.
+// Check gives every Check a deadline (Server.inTime).
+func (d *decider) consume(ctx context.Context, p *resourceserver.Principal, req decisions.ConsumeRequest) (*decisions.Decision, error) {
+	deadline, _ := ctx.Deadline()
+	var busy error
+	for attempt := 0; ; attempt++ {
+		start := time.Now()
+		decision, err := d.decisions.RequireAndConsume(ctx, p, req)
+		took := time.Since(start)
+		switch {
+		case err == nil:
+			return decision, nil
+		case busy != nil && ctx.Err() != nil && errors.Is(err, ctx.Err()):
+			return nil, busy
+		case !errors.Is(err, management.ErrConsumeBusy):
+			return nil, err
+		}
+		busy = err
+		wait := busyWait(err, attempt)
+		if time.Now().Add(wait + took).After(deadline) {
+			return nil, err
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, err
+		case <-timer.C:
+		}
+	}
+}
+
+// busyWait is how long a consume_busy answer asks to wait before the next
+// attempt: its Retry-After, else a backoff from half a second, doubling to
+// 8 seconds, with jitter, as the decisions client waits.
+func busyWait(err error, attempt int) time.Duration {
+	var apiErr *management.APIError
+	if errors.As(err, &apiErr) {
+		if wait, ok := apiErr.RetryAfter(); ok {
+			return wait
+		}
+	}
+	backoff := min(500*time.Millisecond<<min(attempt, 4), 8*time.Second)
+	return time.Duration(float64(backoff) * (0.75 + mrand.Float64()/2)) //nolint:gosec // jitter, not a secret
 }
 
 // checkPermission is an entry's permission, asked live: an action check
@@ -337,7 +392,9 @@ func attemptID() (string, error) {
 const answerMargin = 100 * time.Millisecond
 
 // answerInTime is ctx for a call to Pontive, ending before the gateway's
-// deadline by answerMargin, or a quarter of what is left when less is.
+// deadline by answerMargin, or a quarter of what is left when less is. The
+// deadline is the one the gateway sent with the Check, else the decision
+// timeout's (Server.inTime).
 func answerInTime(ctx context.Context) (context.Context, context.CancelFunc) {
 	deadline, ok := ctx.Deadline()
 	if !ok {

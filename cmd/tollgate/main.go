@@ -44,10 +44,11 @@ var version = "dev"
 
 // The environment variables, each a flag's default.
 const (
-	envMap           = "TOLLGATE_MAP"
-	envListen        = "TOLLGATE_LISTEN"
-	envMetricsListen = "TOLLGATE_METRICS_LISTEN"
-	envMaxBodyBytes  = "TOLLGATE_MAX_BODY_BYTES"
+	envMap             = "TOLLGATE_MAP"
+	envListen          = "TOLLGATE_LISTEN"
+	envMetricsListen   = "TOLLGATE_METRICS_LISTEN"
+	envMaxBodyBytes    = "TOLLGATE_MAX_BODY_BYTES"
+	envDecisionTimeout = "TOLLGATE_DECISION_TIMEOUT"
 )
 
 const (
@@ -74,8 +75,11 @@ type config struct {
 	metricsListen string
 	managementURL string
 	maxBodyBytes  int64
-	check         bool
-	version       bool
+	// decisionTimeout is the deadline of a Check the gateway sends none
+	// with (extauthz.Options.DecisionTimeout).
+	decisionTimeout time.Duration
+	check           bool
+	version         bool
 }
 
 func parseFlags(args []string, getenv func(string) string) (config, error) {
@@ -93,6 +97,14 @@ func parseFlags(args []string, getenv func(string) string) (config, error) {
 		}
 		maxBody = n
 	}
+	decisionTimeout := extauthz.DefaultDecisionTimeout
+	if v := getenv(envDecisionTimeout); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d <= 0 {
+			return config{}, fmt.Errorf("%s is a duration above zero, such as 3s, not %q", envDecisionTimeout, v)
+		}
+		decisionTimeout = d
+	}
 	var c config
 	fs := flag.NewFlagSet("tollgate", flag.ContinueOnError)
 	fs.StringVar(&c.mapPath, "map", or(envMap, "tollgate.yaml"), "the map's path (env "+envMap+")")
@@ -102,6 +114,8 @@ func parseFlags(args []string, getenv func(string) string) (config, error) {
 	fs.StringVar(&c.managementURL, "management-url", or(management.EnvManagementURL, ""),
 		"the management API's origin; default: the region the secret key names (env "+management.EnvManagementURL+")")
 	fs.Int64Var(&c.maxBodyBytes, "max-body-bytes", maxBody, "the largest MCP body read (env "+envMaxBodyBytes+")")
+	fs.DurationVar(&c.decisionTimeout, "decision-timeout", decisionTimeout,
+		"the deadline of a Check the gateway sends none with, such as agentgateway's: set it to the gateway's timeout (env "+envDecisionTimeout+")")
 	fs.BoolVar(&c.check, "check", false, "load and check the map, then exit")
 	fs.BoolVar(&c.version, "version", false, "print the version, then exit")
 	if err := fs.Parse(args); err != nil {
@@ -112,6 +126,9 @@ func parseFlags(args []string, getenv func(string) string) (config, error) {
 	}
 	if c.maxBodyBytes <= 0 {
 		return config{}, errors.New("-max-body-bytes is a number of bytes above zero")
+	}
+	if c.decisionTimeout <= 0 {
+		return config{}, errors.New("-decision-timeout is a duration above zero, such as 3s")
 	}
 	return c, nil
 }
@@ -158,12 +175,13 @@ func run(args []string, stdout io.Writer, getenv func(string) string) error {
 	metrics := observe.NewMetrics(version)
 
 	srv, err := extauthz.New(m, extauthz.Options{
-		SecretKey:      getenv(pontive.EnvSecretKey),
-		ManagementURL:  c.managementURL,
-		MaxBodyBytes:   c.maxBodyBytes,
-		Logger:         logger,
-		Metrics:        metrics,
-		TracerProvider: tp,
+		SecretKey:       getenv(pontive.EnvSecretKey),
+		ManagementURL:   c.managementURL,
+		MaxBodyBytes:    c.maxBodyBytes,
+		DecisionTimeout: c.decisionTimeout,
+		Logger:          logger,
+		Metrics:         metrics,
+		TracerProvider:  tp,
 	})
 	if err != nil {
 		return err
