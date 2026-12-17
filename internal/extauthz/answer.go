@@ -13,6 +13,7 @@ import (
 	"github.com/pontivehq/pontive-go/resourceserver"
 	rpcstatus "google.golang.org/genproto/googleapis/rpc/status"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/protobuf/types/known/structpb"
 )
 
 // The headers an allow sets on the upstream request (pontive-spec 58 D9,
@@ -26,6 +27,7 @@ const (
 // x-pontive-* header the client sent removed. A header Tollgate sets
 // overwrites the client's, so it is not also listed for removal: a gateway
 // that applies removals after it sets headers would take Tollgate's away.
+// The values set go into the dynamic metadata as well (D9).
 func allow(r *request, p *resourceserver.Principal) *authv3.CheckResponse {
 	var set []*corev3.HeaderValueOption
 	var names []string
@@ -53,7 +55,27 @@ func allow(r *request, p *resourceserver.Principal) *authv3.CheckResponse {
 			Headers:         set,
 			HeadersToRemove: remove,
 		}},
+		DynamicMetadata: dynamicMetadata(set),
 	}
+}
+
+// dynamicMetadata holds the x-pontive-* values an allow sets, for the
+// gateway's access log and its rate limits per caller: Envoy keeps them
+// under envoy.filters.http.ext_authz. Each is named as its header without
+// the prefix, in snake case: x-pontive-client-id is client_id.
+func dynamicMetadata(set []*corev3.HeaderValueOption) *structpb.Struct {
+	if len(set) == 0 {
+		return nil
+	}
+	fields := make(map[string]*structpb.Value, len(set))
+	for _, h := range set {
+		name, ok := strings.CutPrefix(h.GetHeader().GetKey(), pontiveHeaderPrefix)
+		if !ok {
+			continue
+		}
+		fields[strings.ReplaceAll(name, "-", "_")] = structpb.NewStringValue(h.GetHeader().GetValue())
+	}
+	return &structpb.Struct{Fields: fields}
 }
 
 // deny is a denial carrying resp: its status, headers and body go to the

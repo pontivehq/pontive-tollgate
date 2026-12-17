@@ -26,7 +26,7 @@ The gateway calls `envoy.service.auth.v3.Authorization/Check` for each request, 
 5. **No entry:** allowed with `unmapped: verify`, the default; refused with `unmapped: deny`.
 6. **An entry with a permission or a feature** is decided by Pontive: a live permission check, and for a paid call a decision that charges it (coming next).
 
-On an allow, Tollgate removes every `x-pontive-*` header the client sent and sets its own, `x-pontive-sub` and `x-pontive-client-id`, so your backend can trust them behind the gateway. The token is forwarded unchanged. A refusal carries the status, headers and body the SDKs answer with.
+On an allow, Tollgate removes every `x-pontive-*` header the client sent and sets its own, `x-pontive-sub` and `x-pontive-client-id`, so your backend can trust them behind the gateway. The token is forwarded unchanged. The same values go into the gateway's dynamic metadata, named without the prefix: Envoy's access log reads them as `%DYNAMIC_METADATA(envoy.filters.http.ext_authz:sub)%`, and its rate limits can count per caller with them. A refusal carries the status, headers and body the SDKs answer with.
 
 ### Paths
 
@@ -165,6 +165,8 @@ meshConfig:
       service: tollgate.pontive.svc.cluster.local
       port: 9001
       timeout: 3s
+      failOpen: false
+      statusOnError: "403"
       includeRequestBodyInCheck: { maxRequestBytes: 1048576 }
 ---
 apiVersion: security.istio.io/v1

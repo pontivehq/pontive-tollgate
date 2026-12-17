@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -498,9 +499,14 @@ func TestHeaders(t *testing.T) {
 	headers["x-pontive-decision"] = "allowed"
 	headers["x-other"] = "kept"
 
-	ok := allowed(t, f.check(t, checkRequest("GET", "/v1/invoices", headers, "")))
+	resp := f.check(t, checkRequest("GET", "/v1/invoices", headers, ""))
+	ok := allowed(t, resp)
 	if got := headerValue(ok.GetHeaders(), "x-pontive-sub"); got != "user_alice" {
 		t.Errorf("x-pontive-sub = %q", got)
+	}
+	// The values set go into the dynamic metadata too, the client's not.
+	if got := resp.GetDynamicMetadata().AsMap(); !maps.Equal(got, map[string]any{"sub": "user_alice", "client_id": "app_123"}) {
+		t.Errorf("dynamic metadata %v", got)
 	}
 	if got := headerValue(ok.GetHeaders(), "x-pontive-client-id"); got != "app_123" {
 		t.Errorf("x-pontive-client-id = %q", got)
