@@ -13,9 +13,11 @@ Tollgate is an external authorization (`ext_authz`, ext-authz) gRPC server you r
 
 Charging is opt-in per route: an entry with a billing feature is checked and charged, any other only checked.
 
-## Status: under construction
+<!-- x-release-please-start-version -->
 
-This build verifies tokens, reads MCP calls, holds tools and routes to their scopes, decides the entries you map with Pontive, charging the paid ones, and lets unmapped calls through or refuses them, with metrics, traces, health checks, an image and example manifests.
+**Status:** released; the latest release is 0.1.2. To set it up beside Envoy, Istio or agentgateway, follow the guide [Authorize calls at your gateway](https://www.pontive.com/docs/guides/authorize-calls-at-your-gateway).
+
+<!-- x-release-please-end -->
 
 ## How it works
 
@@ -255,7 +257,7 @@ Go's runtime and process metrics come with them. Alert on `outcome="error"`, and
 
 ## Verifying the image
 
-Each release's image is signed keylessly with [cosign](https://github.com/sigstore/cosign) by the workflow that published it, and carries a SLSA provenance attestation and an SPDX SBOM attestation, both in GitHub's attestation store and in the registry. With the digest from the release notes:
+Each release's image is signed keylessly with [cosign](https://github.com/sigstore/cosign) by the workflow that published it, and carries a SLSA provenance attestation and an SPDX SBOM attestation, both in GitHub's attestation store and in the registry. The `cosign verify` below needs cosign v3 or later: the image is signed with cosign v3.1.6, and cosign v2.6.1 reports `no signatures found` for it. With the digest from the release notes:
 
 ```sh
 IMAGE=ghcr.io/pontivehq/tollgate@sha256:…
