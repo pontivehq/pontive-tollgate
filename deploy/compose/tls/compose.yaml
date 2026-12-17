@@ -1,0 +1,24 @@
+# The example with TLS between Envoy and Tollgate, Envoy presenting a
+# client certificate: mTLS. Make the certificates, then add this file to
+# the example's:
+#
+#   deploy/compose/tls/certs.sh
+#   docker compose -f deploy/compose/compose.yaml -f deploy/compose/tls/compose.yaml up
+#
+# Paths are relative to deploy/compose, the first file's. Each certificate
+# directory is mounted whole, so certs.sh can issue new ones while it runs.
+services:
+  tollgate:
+    environment:
+      TOLLGATE_TLS_CERT: /etc/tollgate-tls/tls.crt
+      TOLLGATE_TLS_KEY: /etc/tollgate-tls/tls.key
+      # mTLS: Envoy's client certificate must chain to this CA. Without it,
+      # TLS alone; drop tls_certificates from tls/envoy.yaml too.
+      TOLLGATE_TLS_CLIENT_CA: /etc/tollgate-tls/ca.crt
+    volumes:
+      - ./tls/certs/tollgate:/etc/tollgate-tls:ro
+
+  envoy:
+    volumes:
+      - ./tls/envoy.yaml:/etc/envoy/envoy.yaml:ro
+      - ./tls/certs/envoy:/etc/envoy/tls:ro

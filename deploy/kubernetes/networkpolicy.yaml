@@ -1,7 +1,8 @@
 # Only the gateway may call Tollgate: every Check it answers can spend a
 # paid decision, so whoever reaches the port with a token can spend that
 # token's allowance (pontive-spec 58 D1). Set the selectors to your
-# gateway's namespace and pods, and to your Prometheus.
+# gateway's namespace and pods, and to your Prometheus. The tls component
+# adds mTLS on top: the gateway's client certificate, too.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:

@@ -1,0 +1,18 @@
+# TLS, and mTLS, on Tollgate's gRPC port, from a cert-manager Certificate.
+# Optional: plain gRPC is the default, and right in a service mesh, whose
+# own mTLS covers the hop, or with Tollgate in the gateway's pod. Turn it
+# on in ../kustomization.yaml:
+#
+#   components:
+#     - tls
+#
+# It adds the Certificate, mounts its Secret at /etc/tollgate-tls, and sets
+# TOLLGATE_TLS_CERT, TOLLGATE_TLS_KEY and TOLLGATE_TLS_CLIENT_CA. Tollgate
+# reads the files again every 5 seconds, so a renewal needs no restart.
+# The probes and /metrics stay plain HTTP on the metrics port.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - certificate.yaml
+patches:
+  - path: deployment.yaml

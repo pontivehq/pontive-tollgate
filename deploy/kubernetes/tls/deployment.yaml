@@ -1,0 +1,28 @@
+# The Certificate's Secret, mounted as a whole volume: a subPath mount is
+# never updated, so a renewal would not reach Tollgate.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tollgate
+spec:
+  template:
+    spec:
+      containers:
+        - name: tollgate
+          env:
+            - name: TOLLGATE_TLS_CERT
+              value: /etc/tollgate-tls/tls.crt
+            - name: TOLLGATE_TLS_KEY
+              value: /etc/tollgate-tls/tls.key
+            # mTLS: a client certificate from this CA is required. Remove
+            # it for TLS without client certificates.
+            - name: TOLLGATE_TLS_CLIENT_CA
+              value: /etc/tollgate-tls/ca.crt
+          volumeMounts:
+            - name: tls
+              mountPath: /etc/tollgate-tls
+              readOnly: true
+      volumes:
+        - name: tls
+          secret:
+            secretName: tollgate-tls

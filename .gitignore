@@ -5,3 +5,4 @@
 .env
 go.work
 go.work.sum
+/deploy/compose/tls/certs/

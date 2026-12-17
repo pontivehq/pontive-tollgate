@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # The gateway tests against Envoy in Docker Compose (pontive-spec 58 §10):
 # deploy/compose's Envoy and upstream, Tollgate built from this checkout,
-# and the stand-in Pontive. Three rounds: the map's unmapped: verify, then
-# deny, then Tollgate stopped, which the gateway must fail closed on. After
-# the first, Envoy's access log must hold Tollgate's dynamic metadata.
+# and the stand-in Pontive. Four rounds: the map's unmapped: verify, then
+# deny, then Tollgate stopped, which the gateway must fail closed on, then
+# unmapped: verify again with deploy/compose/tls, mTLS between Envoy and
+# Tollgate, and a certificate renewed while Tollgate runs. After the first,
+# Envoy's access log must hold Tollgate's dynamic metadata.
 #
 #   test/envoy/run.sh
 set -euo pipefail
@@ -17,6 +19,9 @@ export GOWORK=off
 
 compose() { docker compose -p tollgate-e2e -f deploy/compose/compose.yaml -f test/envoy/compose.yaml "$@"; }
 export -f compose
+tls_compose() {
+  docker compose -p tollgate-e2e -f deploy/compose/compose.yaml -f deploy/compose/tls/compose.yaml -f test/envoy/compose.yaml "$@"
+}
 
 # ready waits until Tollgate is ready and Envoy reaches it.
 ready() {
@@ -57,4 +62,27 @@ echo "::endgroup::"
 echo "::group::Tollgate stopped"
 compose stop tollgate
 E2E_TOLLGATE_STOPPED=1 go test -tags e2e -count=1 -v -run TestTollgateStopped ./test/e2e
+echo "::endgroup::"
+
+echo "::group::mTLS between Envoy and Tollgate"
+deploy/compose/tls/certs.sh
+E2E_UNMAPPED=verify tls_compose up --detach --quiet-pull tollgate envoy
+ready
+grep -q '"tls":"mtls"' <<<"$(tls_compose logs --no-color tollgate)"
+E2E_UNMAPPED=verify go test -tags e2e -count=1 -v ./test/e2e
+# A renewal: new certificates from the same CA, loaded with no restart.
+deploy/compose/tls/certs.sh
+reloaded=""
+for _ in $(seq 1 30); do
+  if grep -q 'the TLS files changed and were loaded' <<<"$(tls_compose logs --no-color tollgate)"; then
+    reloaded=1
+    break
+  fi
+  sleep 1
+done
+if [ -z "$reloaded" ]; then
+  echo "Tollgate did not load the renewed certificate" >&2
+  exit 1
+fi
+E2E_UNMAPPED=verify go test -tags e2e -count=1 -v -run 'TestTokens|TestScopes' ./test/e2e
 echo "::endgroup::"

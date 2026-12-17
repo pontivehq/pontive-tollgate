@@ -1,0 +1,44 @@
+# Tollgate's serving certificate, renewed by cert-manager into the Secret
+# tollgate-tls: tls.crt, tls.key, and ca.crt, the issuing CA.
+#
+# Set issuerRef to a CA issuer of yours. With mTLS the client CA is that
+# same ca.crt, so issue the gateway's client certificate from the same
+# issuer, with the client auth usage; every certificate that CA issues gets
+# in, so keep the CA for this. An issuer that leaves ca.crt empty, such as
+# ACME, cannot serve as the client CA: point TOLLGATE_TLS_CLIENT_CA at a
+# bundle of your own.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: tollgate
+  labels:
+    app.kubernetes.io/name: tollgate
+    app.kubernetes.io/part-of: pontive
+spec:
+  secretName: tollgate-tls
+  # The names the gateway dials and verifies, in the namespace pontive.
+  dnsNames:
+    - tollgate.pontive.svc.cluster.local
+    - tollgate.pontive.svc
+    - tollgate.pontive
+  usages: [server auth]
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Always
+  duration: 2160h # 90 days; renewed a third before it ends
+  issuerRef:
+    group: cert-manager.io
+    kind: ClusterIssuer
+    name: pontive-internal-ca
+# The gateway's client certificate, for mTLS, in the gateway's namespace:
+#
+#   apiVersion: cert-manager.io/v1
+#   kind: Certificate
+#   metadata: { name: tollgate-client, namespace: gateway }
+#   spec:
+#     secretName: tollgate-client
+#     commonName: envoy
+#     usages: [client auth]
+#     privateKey: { algorithm: ECDSA, size: 256, rotationPolicy: Always }
+#     issuerRef: { group: cert-manager.io, kind: ClusterIssuer, name: pontive-internal-ca }

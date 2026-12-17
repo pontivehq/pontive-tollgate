@@ -176,7 +176,10 @@ PONTIVE_SECRET_KEY=pontive_sk_… go run ./cmd/tollgate -map tollgate.yaml
 | `-management-url` | `PONTIVE_MANAGEMENT_URL` | the region the secret key names |
 | `-max-body-bytes` | `TOLLGATE_MAX_BODY_BYTES` | 1 MiB |
 | `-decision-timeout` | `TOLLGATE_DECISION_TIMEOUT` | `3s`: the deadline of a Check the gateway sends none with, such as agentgateway's |
-| `-check` | | check the map, then exit |
+| `-tls-cert` | `TOLLGATE_TLS_CERT` | none: plain gRPC. A PEM certificate chain, the leaf first; the gRPC port serves TLS. Set with `-tls-key` |
+| `-tls-key` | `TOLLGATE_TLS_KEY` | none. The certificate's PEM private key |
+| `-tls-client-ca` | `TOLLGATE_TLS_CLIENT_CA` | none. A PEM bundle of CAs: mTLS, a client certificate that chains to one of them required. Needs `-tls-cert` and `-tls-key` |
+| `-check` | | check the map, and the TLS files when set, then exit |
 | `-version` | | print the version, then exit |
 
 The secret key, a `decision` key of your instance, comes from `PONTIVE_SECRET_KEY` only, never a flag or the map. It is required with `api_id` and for entries that ask Pontive.
@@ -221,14 +224,69 @@ spec:
 
 Envoy and Istio send their timeout with each Check, and Tollgate answers within it: every call to Pontive, and every retry of a decision billing answered busy, ends 100 ms before it, so the gateway gets Tollgate's answer, such as `429` with `Retry-After`, rather than its own failure. agentgateway sends none: give its `extAuthz` policy a 3 s `requestTimeout`, and set `-decision-timeout` to the same.
 
-Tollgate's gRPC port is for the gateway alone: every Check it answers can spend a paid decision. Keep other callers out of it.
+Tollgate's gRPC port is for the gateway alone: every Check it answers can spend a paid decision. Keep other callers out of it: with a NetworkPolicy, and where the network between them is not yours alone, with mTLS.
+
+### TLS and mTLS
+
+The gRPC port is plain gRPC by default. That is right in a service mesh, whose own mTLS encrypts the hop and proves who calls, and with Tollgate in the gateway's pod or on its host. Elsewhere, give it a certificate:
+
+- **TLS:** `-tls-cert` and `-tls-key`, set together. The port serves TLS 1.2 or later, with ALPN `h2`, which gRPC needs, and Go's cipher suites less those HTTP/2 forbids.
+- **mTLS:** `-tls-client-ca` as well, a PEM bundle of CAs. A client must present a certificate that chains to one of them, with the `client auth` usage if it lists usages, or the handshake fails and no Check is read. Every certificate those CAs issue gets in, so keep a CA for the gateway alone. Tollgate does not log a refused handshake, which anyone reaching the port could cause; the gateway's own logs and TLS statistics show it.
+
+Half the flags is an error at start: a certificate without its key, or a client CA without both. `-check` reads the files too, says when the certificate expires, and fails on one that has expired.
+
+**Renewals need no restart.** Every 5 seconds Tollgate reads the three files again. When they changed and load, the next handshake gets the new key pair and CA bundle; connections already open keep theirs. A change that does not load, such as a key that does not match its certificate or a file half written, is logged as a warning and counted in `tollgate_tls_reloads_total{result="failed"}`, and the last good files are served until one does. This follows cert-manager's renewals and a Kubernetes Secret volume, which swaps its files through a symlink. Mount the Secret as a directory: a `subPath` mount is never updated.
+
+`/metrics`, `/healthz` and `/readyz` stay plain HTTP on the metrics port, whatever the gRPC port serves, so probes and Prometheus need no certificate. Keep that port inside your network, as the NetworkPolicy does.
+
+**Envoy:** a `transport_socket` on Tollgate's cluster, beside its `http2_protocol_options`. It verifies Tollgate's certificate against your CA, for the name the gateway dials, and offers ALPN `h2`; for mTLS it presents the gateway's client certificate. Leave `tls_certificates` out for TLS alone:
+
+```yaml
+- name: pontive_tollgate
+  # type, connect_timeout, http2_protocol_options and load_assignment as before
+  transport_socket:
+    name: envoy.transport_sockets.tls
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
+      sni: tollgate.pontive.svc.cluster.local
+      common_tls_context:
+        alpn_protocols: [h2]
+        validation_context:
+          trusted_ca: { filename: /etc/envoy/tollgate/ca.crt }
+          match_typed_subject_alt_names:
+            - san_type: DNS
+              matcher: { exact: tollgate.pontive.svc.cluster.local }
+        tls_certificates:                     # mTLS only
+          - certificate_chain: { filename: /etc/envoy/tollgate/tls.crt }
+            private_key: { filename: /etc/envoy/tollgate/tls.key }
+```
+
+[`deploy/compose/tls/envoy.yaml`](deploy/compose/tls/envoy.yaml) is the same for the Compose example, where the name is `tollgate`. Envoy reads files named in its static configuration once; to renew its own client certificate without a restart, deliver it over SDS.
+
+**Istio:** in the mesh, leave Tollgate's TLS off. With Tollgate in the mesh, a sidecar or ambient, the mesh's mTLS covers the hop, and an `AuthorizationPolicy` on Tollgate's port can admit only your gateway's identities. Tollgate's own TLS is for a Tollgate outside the mesh: a `DestinationRule` for its host with `tls.mode: SIMPLE`, or `MUTUAL` with the gateway's client certificate, has the proxies originate it.
+
+**agentgateway:** a `backendTLS` policy under the `extAuthz` policy's `policies`, beside its `requestTimeout`; leave `cert` and `key` out for TLS alone:
+
+```yaml
+extAuthz:
+  host: tollgate.pontive.svc.cluster.local:9001
+  # protocol, failureMode and includeRequestBody as before
+  policies:
+    http:
+      requestTimeout: 3s
+    backendTLS:
+      root: /etc/agentgateway/tollgate/ca.crt
+      cert: /etc/agentgateway/tollgate/tls.crt   # mTLS only
+      key: /etc/agentgateway/tollgate/tls.key    # mTLS only
+      alpn: [h2]
+```
 
 ### Deploying
 
-- **Kubernetes:** [`deploy/kubernetes`](deploy/kubernetes) is a Kustomization: two replicas spread across nodes with a PodDisruptionBudget, probes on `/readyz` and `/healthz`, a read-only non-root container, the map as a ConfigMap, a Service, and a NetworkPolicy that lets in only your gateway and your Prometheus, and lets out only DNS and HTTPS. Edit `tollgate.yaml` and the NetworkPolicy's selectors, create the Secret holding `PONTIVE_SECRET_KEY` yourself, then `kubectl apply -k deploy/kubernetes`.
-- **Docker Compose:** [`deploy/compose`](deploy/compose) runs Envoy, with the filter above, in front of a sample upstream that echoes what it receives. Edit `tollgate.yaml`, set `PONTIVE_SECRET_KEY`, and `docker compose -f deploy/compose/compose.yaml up`; Envoy listens on `localhost:8080`.
+- **Kubernetes:** [`deploy/kubernetes`](deploy/kubernetes) is a Kustomization: two replicas spread across nodes with a PodDisruptionBudget, probes on `/readyz` and `/healthz`, a read-only non-root container, the map as a ConfigMap, a Service, and a NetworkPolicy that lets in only your gateway and your Prometheus, and lets out only DNS and HTTPS. Edit `tollgate.yaml` and the NetworkPolicy's selectors, create the Secret holding `PONTIVE_SECRET_KEY` yourself, then `kubectl apply -k deploy/kubernetes`. For TLS or mTLS on the gRPC port, turn on the [`tls`](deploy/kubernetes/tls) component in `kustomization.yaml`: a cert-manager Certificate from an issuer you name, its Secret mounted at `/etc/tollgate-tls`, and the three variables, the client CA being the issuer's `ca.crt`.
+- **Docker Compose:** [`deploy/compose`](deploy/compose) runs Envoy, with the filter above, in front of a sample upstream that echoes what it receives. Edit `tollgate.yaml`, set `PONTIVE_SECRET_KEY`, and `docker compose -f deploy/compose/compose.yaml up`; Envoy listens on `localhost:8080`. For mTLS between Envoy and Tollgate, run [`deploy/compose/tls/certs.sh`](deploy/compose/tls/certs.sh), which makes a CA and the two certificates, and add `-f deploy/compose/tls/compose.yaml`.
 
-CI runs that Compose file on every push, with Tollgate built from the commit and a stand-in Pontive whose decision route answers as the SDKs' shared vectors do, through the cases of the conformance plan a stand-in can prove ([`test/envoy`](test/envoy)). The `istio` workflow runs them through Istio on kind as well, weekly, on each release and by hand: Istio's `CUSTOM` action with Tollgate as the mesh's extension provider, through a sidecar and through an ambient waypoint ([`test/istio`](test/istio)).
+CI runs that Compose file on every push, with Tollgate built from the commit and a stand-in Pontive whose decision route answers as the SDKs' shared vectors do, through the cases of the conformance plan a stand-in can prove, then again with mTLS between Envoy and Tollgate and a certificate renewed while it runs ([`test/envoy`](test/envoy)). The `istio` workflow runs them through Istio on kind as well, weekly, on each release and by hand: Istio's `CUSTOM` action with Tollgate as the mesh's extension provider, through a sidecar and through an ambient waypoint ([`test/istio`](test/istio)).
 
 ## Operating it
 
@@ -243,9 +301,11 @@ CI runs that Compose file on every push, with Tollgate built from the commit and
 | `tollgate_pontive_request_duration_seconds{call}` | How long Pontive took. |
 | `tollgate_scopes_refreshes_total{result}`, `tollgate_scopes_last_refresh_timestamp_seconds` | Reads of the API's scopes, and when the last good one was. A failed refresh keeps the last good copy. |
 | `tollgate_late_writes_pending` | Late writes held until billing answers. |
+| `tollgate_tls_certificate_expiration_timestamp_seconds` | When the certificate the gRPC port serves expires; shown only with TLS. |
+| `tollgate_tls_reloads_total{result}` | Changes to the TLS files: `ok`, served from the next handshake, or `failed`, the last good files kept. |
 | `tollgate_build_info{version, go_version}` | The build. |
 
-Go's runtime and process metrics come with them. Alert on `outcome="error"`, and on `time() - tollgate_scopes_last_refresh_timestamp_seconds` growing past a few refreshes.
+Go's runtime and process metrics come with them. Alert on `outcome="error"`, on `time() - tollgate_scopes_last_refresh_timestamp_seconds` growing past a few refreshes, and with TLS on `tollgate_tls_certificate_expiration_timestamp_seconds - time()` falling under a week, which a renewal that never reaches Tollgate shows.
 
 **Health.** `/healthz` answers `200` while the process runs. `/readyz` answers `200` once the gRPC port serves the loaded map and, for an MCP endpoint with `api_id`, once the API's scopes have been read; until then tool calls are refused as Pontive unavailable, `authorization_unavailable`, and Tollgate retries the read with a backoff.
 

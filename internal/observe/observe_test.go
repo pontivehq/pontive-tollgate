@@ -87,6 +87,41 @@ func TestChecks(t *testing.T) {
 	none.PontiveRequest(CallKeys, "2xx", time.Millisecond, time.Now())
 }
 
+func TestTLSMetrics(t *testing.T) {
+	m := NewMetrics("dev")
+	handler := Handler(m, &Health{})
+	if _, body := get(t, handler, "/metrics"); strings.Contains(body, "tollgate_tls_") {
+		t.Errorf("TLS metrics without TLS:\n%s", body)
+	}
+
+	expires := time.Date(2027, 3, 1, 0, 0, 0, 0, time.UTC)
+	m.ServingTLS(expires)
+	m.ServingTLS(expires) // registered once
+	if got := testutil.ToFloat64(m.tlsExpiry); got != float64(expires.Unix()) {
+		t.Errorf("expiry %v", got)
+	}
+	renewed := expires.Add(60 * 24 * time.Hour)
+	m.TLSReloaded(renewed, nil)
+	m.TLSReloaded(time.Time{}, io.ErrUnexpectedEOF)
+	if got := testutil.ToFloat64(m.tlsExpiry); got != float64(renewed.Unix()) {
+		t.Errorf("expiry after a reload %v", got)
+	}
+	_, body := get(t, handler, "/metrics")
+	for _, want := range []string{
+		`tollgate_tls_reloads_total{result="ok"} 1`,
+		`tollgate_tls_reloads_total{result="failed"} 1`,
+		"tollgate_tls_certificate_expiration_timestamp_seconds 1.8",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("/metrics lacks %q", want)
+		}
+	}
+
+	var none *Metrics
+	none.ServingTLS(expires)
+	none.TLSReloaded(expires, nil)
+}
+
 func TestTransport(t *testing.T) {
 	var traceparent string
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

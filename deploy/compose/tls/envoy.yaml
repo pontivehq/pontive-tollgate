@@ -1,0 +1,100 @@
+# deploy/compose/envoy.yaml, with TLS to Tollgate: the cluster
+# pontive_tollgate has a transport_socket that verifies Tollgate's
+# certificate against the CA, for the name tollgate, offers ALPN h2, which
+# gRPC needs, and presents Envoy's client certificate for mTLS. The rest is
+# the same: gRPC to Tollgate with a 3-second timeout, failing closed, and
+# the body sent with the Check, up to 1 MiB.
+static_resources:
+  listeners:
+    - name: api
+      address:
+        socket_address: { address: 0.0.0.0, port_value: 8080 }
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: api
+                # Tollgate and the upstream must read a path the same way.
+                normalize_path: true
+                merge_slashes: true
+                access_log:
+                  - name: envoy.access_loggers.stdout
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog
+                      log_format:
+                        json_format:
+                          method: "%REQ(:METHOD)%"
+                          path: "%REQ(:PATH)%"
+                          status: "%RESPONSE_CODE%"
+                          flags: "%RESPONSE_FLAGS%"
+                          duration_ms: "%DURATION%"
+                          tollgate: "%DYNAMIC_METADATA(envoy.filters.http.ext_authz)%"
+                route_config:
+                  name: api
+                  virtual_hosts:
+                    - name: api
+                      domains: ["*"]
+                      routes:
+                        - match: { prefix: "/" }
+                          route: { cluster: upstream }
+                http_filters:
+                  - name: envoy.filters.http.ext_authz
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthz
+                      transport_api_version: V3
+                      grpc_service:
+                        envoy_grpc: { cluster_name: pontive_tollgate }
+                        timeout: 3s                                   # Envoy's 200 ms default is too short
+                      failure_mode_allow: false
+                      with_request_body: { max_request_bytes: 1048576, allow_partial_message: false }
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+
+  clusters:
+    - name: pontive_tollgate
+      type: STRICT_DNS
+      connect_timeout: 1s
+      typed_extension_protocol_options:
+        envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+          "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+          explicit_http_config:
+            http2_protocol_options: {}
+      transport_socket:
+        name: envoy.transport_sockets.tls
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
+          sni: tollgate
+          common_tls_context:
+            alpn_protocols: [h2]
+            validation_context:
+              trusted_ca: { filename: /etc/envoy/tls/ca.crt }
+              match_typed_subject_alt_names:
+                - san_type: DNS
+                  matcher: { exact: tollgate }
+            # mTLS: the client certificate Tollgate's -tls-client-ca admits.
+            # Leave it out for TLS alone.
+            tls_certificates:
+              - certificate_chain: { filename: /etc/envoy/tls/tls.crt }
+                private_key: { filename: /etc/envoy/tls/tls.key }
+      load_assignment:
+        cluster_name: pontive_tollgate
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address: { address: tollgate, port_value: 9001 }
+
+    # Your service. The example's is traefik/whoami, which echoes the request
+    # it received, x-pontive-* headers included.
+    - name: upstream
+      type: STRICT_DNS
+      connect_timeout: 1s
+      load_assignment:
+        cluster_name: upstream
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address: { address: upstream, port_value: 8080 }

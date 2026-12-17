@@ -6,6 +6,7 @@ package observe
 
 import (
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -53,6 +54,11 @@ type Metrics struct {
 	scopes         *prometheus.CounterVec
 	scopesAt       prometheus.Gauge
 
+	// The gRPC port's TLS, registered only when it serves TLS.
+	tlsOnce    sync.Once
+	tlsReloads *prometheus.CounterVec
+	tlsExpiry  prometheus.Gauge
+
 	lateWrites atomic.Pointer[func() float64]
 }
 
@@ -97,6 +103,14 @@ func NewMetrics(version string) *Metrics {
 			Name: "tollgate_scopes_last_refresh_timestamp_seconds",
 			Help: "When the API's scopes were last read from Pontive, in Unix seconds; 0 before the first read.",
 		}),
+		tlsReloads: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "tollgate_tls_reloads_total",
+			Help: "Changes to the gRPC port's TLS files, by result: ok, served from the next handshake, or failed, which keeps the last good files.",
+		}, []string{"result"}),
+		tlsExpiry: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "tollgate_tls_certificate_expiration_timestamp_seconds",
+			Help: "When the certificate the gRPC port serves expires, in Unix seconds.",
+		}),
 	}
 	late := prometheus.NewGaugeFunc(prometheus.GaugeOpts{
 		Name: "tollgate_late_writes_pending",
@@ -119,6 +133,30 @@ func NewMetrics(version string) *Metrics {
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 	)
 	return m
+}
+
+// ServingTLS says the gRPC port serves TLS with a certificate that expires
+// at notAfter. The TLS metrics are shown from then on, and not without TLS.
+func (m *Metrics) ServingTLS(notAfter time.Time) {
+	if m == nil {
+		return
+	}
+	m.tlsOnce.Do(func() { m.registry.MustRegister(m.tlsReloads, m.tlsExpiry) })
+	m.tlsExpiry.Set(float64(notAfter.Unix()))
+}
+
+// TLSReloaded records a change to the TLS files: loaded, with the new
+// certificate's expiry, or refused when err is set.
+func (m *Metrics) TLSReloaded(notAfter time.Time, err error) {
+	if m == nil {
+		return
+	}
+	if err != nil {
+		m.tlsReloads.WithLabelValues("failed").Inc()
+		return
+	}
+	m.tlsReloads.WithLabelValues("ok").Inc()
+	m.tlsExpiry.Set(float64(notAfter.Unix()))
 }
 
 // Registry is where the metrics are registered, for the /metrics handler.

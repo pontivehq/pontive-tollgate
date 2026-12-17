@@ -10,6 +10,11 @@
 // map. Traces are sent over OTLP when the standard OTEL_EXPORTER_OTLP_*
 // environment names an endpoint.
 //
+// The gRPC port is plain gRPC unless -tls-cert and -tls-key name a
+// certificate and its key; -tls-client-ca then requires a client
+// certificate from the gateway, mTLS. The files are read again when they
+// change. The metrics port stays plain HTTP.
+//
 // On SIGTERM or SIGINT Tollgate stops being ready, stops taking Checks,
 // answers those in flight, and drains what they left behind. A second
 // signal stops it at once.
@@ -33,10 +38,12 @@ import (
 	pontive "github.com/pontivehq/pontive-go"
 	"github.com/pontivehq/pontive-go/management"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 
 	"github.com/pontivehq/tollgate/internal/extauthz"
 	"github.com/pontivehq/tollgate/internal/mapfile"
 	"github.com/pontivehq/tollgate/internal/observe"
+	"github.com/pontivehq/tollgate/internal/tlsfiles"
 )
 
 // version is the release, set at build: -ldflags "-X main.version=0.1.0".
@@ -49,6 +56,9 @@ const (
 	envMetricsListen   = "TOLLGATE_METRICS_LISTEN"
 	envMaxBodyBytes    = "TOLLGATE_MAX_BODY_BYTES"
 	envDecisionTimeout = "TOLLGATE_DECISION_TIMEOUT"
+	envTLSCert         = "TOLLGATE_TLS_CERT"
+	envTLSKey          = "TOLLGATE_TLS_KEY"
+	envTLSClientCA     = "TOLLGATE_TLS_CLIENT_CA"
 )
 
 const (
@@ -60,6 +70,8 @@ const (
 	// the longest wait between two reads while none has succeeded.
 	scopesTimeout  = 10 * time.Second
 	scopesRetryMax = 30 * time.Second
+	// tlsReloadEvery is how often the TLS files are read again.
+	tlsReloadEvery = 5 * time.Second
 )
 
 func main() {
@@ -78,8 +90,10 @@ type config struct {
 	// decisionTimeout is the deadline of a Check the gateway sends none
 	// with (extauthz.Options.DecisionTimeout).
 	decisionTimeout time.Duration
-	check           bool
-	version         bool
+	// tls names the gRPC port's PEM files; none for plain gRPC.
+	tls     tlsfiles.Files
+	check   bool
+	version bool
 }
 
 func parseFlags(args []string, getenv func(string) string) (config, error) {
@@ -116,7 +130,12 @@ func parseFlags(args []string, getenv func(string) string) (config, error) {
 	fs.Int64Var(&c.maxBodyBytes, "max-body-bytes", maxBody, "the largest MCP body read (env "+envMaxBodyBytes+")")
 	fs.DurationVar(&c.decisionTimeout, "decision-timeout", decisionTimeout,
 		"the deadline of a Check the gateway sends none with, such as agentgateway's: set it to the gateway's timeout (env "+envDecisionTimeout+")")
-	fs.BoolVar(&c.check, "check", false, "load and check the map, then exit")
+	fs.StringVar(&c.tls.Cert, "tls-cert", or(envTLSCert, ""),
+		"a PEM certificate chain, the leaf first: the gRPC port serves TLS, with -tls-key; default plain gRPC (env "+envTLSCert+")")
+	fs.StringVar(&c.tls.Key, "tls-key", or(envTLSKey, ""), "the certificate's PEM private key (env "+envTLSKey+")")
+	fs.StringVar(&c.tls.ClientCA, "tls-client-ca", or(envTLSClientCA, ""),
+		"a PEM bundle of the CAs a client certificate must chain to: mTLS, a client without one refused (env "+envTLSClientCA+")")
+	fs.BoolVar(&c.check, "check", false, "load and check the map, and the TLS files if set, then exit")
 	fs.BoolVar(&c.version, "version", false, "print the version, then exit")
 	if err := fs.Parse(args); err != nil {
 		return config{}, err
@@ -129,6 +148,12 @@ func parseFlags(args []string, getenv func(string) string) (config, error) {
 	}
 	if c.decisionTimeout <= 0 {
 		return config{}, errors.New("-decision-timeout is a duration above zero, such as 3s")
+	}
+	if (c.tls.Cert == "") != (c.tls.Key == "") {
+		return config{}, errors.New("-tls-cert and -tls-key are set together, or neither")
+	}
+	if c.tls.ClientCA != "" && c.tls.Cert == "" {
+		return config{}, errors.New("-tls-client-ca needs -tls-cert and -tls-key: a client certificate is asked for over TLS")
 	}
 	return c, nil
 }
@@ -149,9 +174,14 @@ func run(args []string, stdout io.Writer, getenv func(string) string) error {
 	if err != nil {
 		return err
 	}
+	var certs *tlsfiles.Server
+	if c.tls.Cert != "" {
+		if certs, err = tlsfiles.Load(c.tls); err != nil {
+			return err
+		}
+	}
 	if c.check {
-		_, err := fmt.Fprintf(stdout, "%s: the map is good\n", c.mapPath)
-		return err
+		return checked(stdout, c, certs)
 	}
 
 	// One JSON line per refusal and per failure; never the token or a tool's
@@ -208,7 +238,28 @@ func run(args []string, stdout io.Writer, getenv func(string) string) error {
 		return err
 	}
 	// A Check carries the body and the headers: room for both.
-	g := grpc.NewServer(grpc.MaxRecvMsgSize(int(c.maxBodyBytes) + 1<<20)) //nolint:gosec // bounded by the operator's own limit
+	opts := []grpc.ServerOption{grpc.MaxRecvMsgSize(int(c.maxBodyBytes) + 1<<20)} //nolint:gosec // bounded by the operator's own limit
+	tlsMode := "off"
+	if certs != nil {
+		opts = append(opts, grpc.Creds(credentials.NewTLS(certs.Config())))
+		tlsMode = "tls"
+		if certs.Mutual() {
+			tlsMode = "mtls"
+		}
+		metrics.ServingTLS(certs.NotAfter())
+		if time.Now().After(certs.NotAfter()) {
+			logger.Warn("the TLS certificate has expired: gateways refuse it until it is renewed", "not_after", certs.NotAfter().UTC())
+		}
+		go certs.Watch(ctx, tlsReloadEvery, func(err error) {
+			metrics.TLSReloaded(certs.NotAfter(), err)
+			if err != nil {
+				logger.Warn("the TLS files changed but do not load; the last good ones are still served", "error", err)
+				return
+			}
+			logger.Info("the TLS files changed and were loaded: new connections are served them", "not_after", certs.NotAfter().UTC())
+		})
+	}
+	g := grpc.NewServer(opts...)
 	srv.Register(g)
 
 	served := make(chan error, 1)
@@ -217,7 +268,7 @@ func run(args []string, stdout io.Writer, getenv func(string) string) error {
 	if srv.ReadsScopes() {
 		go readScopes(ctx, srv, health, logger)
 	}
-	logger.Info("tollgate is serving", "version", version, "listen", lis.Addr().String(), "metrics", ops.Addr().String(),
+	logger.Info("tollgate is serving", "version", version, "listen", lis.Addr().String(), "tls", tlsMode, "metrics", ops.Addr().String(),
 		"resource", m.Resource, "routes", len(m.Routes), "mcp", m.MCP != nil, "tracing", observe.TracingEnabled(getenv))
 
 	select {
@@ -243,6 +294,28 @@ func run(args []string, stdout io.Writer, getenv func(string) string) error {
 		logger.Error("the drain did not finish", "error", err)
 	}
 	logger.Info("tollgate stopped")
+	return nil
+}
+
+// checked says what -check found good: the map, and the TLS files if set.
+func checked(stdout io.Writer, c config, certs *tlsfiles.Server) error {
+	if _, err := fmt.Fprintf(stdout, "%s: the map is good\n", c.mapPath); err != nil {
+		return err
+	}
+	if certs == nil {
+		return nil
+	}
+	if expired := certs.NotAfter(); time.Now().After(expired) {
+		return fmt.Errorf("%s: the certificate expired at %s", c.tls.Cert, expired.UTC().Format(time.RFC3339))
+	}
+	if _, err := fmt.Fprintf(stdout, "%s: the certificate and its key are good, until %s\n",
+		c.tls.Cert, certs.NotAfter().UTC().Format(time.RFC3339)); err != nil {
+		return err
+	}
+	if certs.Mutual() {
+		_, err := fmt.Fprintf(stdout, "%s: the client CA bundle is good: a client certificate is required\n", c.tls.ClientCA)
+		return err
+	}
 	return nil
 }
 

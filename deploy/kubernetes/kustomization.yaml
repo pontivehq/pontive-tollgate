@@ -15,6 +15,10 @@ resources:
   - service.yaml
   - networkpolicy.yaml
   - poddisruptionbudget.yaml
+# TLS, or mTLS, on the gRPC port, from a cert-manager Certificate: see
+# tls/kustomization.yaml.
+# components:
+#   - tls
 # The map, as a ConfigMap whose name changes with its content, so an edit
 # rolls the pods.
 configMapGenerator:
