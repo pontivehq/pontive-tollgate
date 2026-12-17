@@ -348,7 +348,9 @@ func checkApproval(c *call, in inputs) approval.Context {
 // idempotency_key argument, then the session's call id; on a route the
 // entry's expression, else the Idempotency-Key header. With none the call
 // is not run, transaction_id_required. An expression naming what the call
-// does not carry gives none.
+// does not carry gives none. One the decision route would refuse, not 1 to
+// 128 printable ASCII characters, is invalid_request, saying where the
+// caller sets one.
 func transactionID(r *request, c *call) (string, error) {
 	e := c.entry
 	if e.Attempt {
@@ -365,16 +367,54 @@ func transactionID(r *request, c *call) (string, error) {
 			mapped = v
 		}
 	}
-	if c.tool != "" {
-		return decisions.ToolTransactionID(mapped, c.args, c.session, c.id)
+	// Where the caller sets the transaction id, when the map does not.
+	hint := "send the call again with an Idempotency-Key header of " + transactionIDForm
+	var txn string
+	switch {
+	case c.tool != "":
+		var err error
+		if txn, err = decisions.ToolTransactionID(mapped, c.args, c.session, c.id); err != nil {
+			return "", err
+		}
+		hint = "call again with an " + decisions.IdempotencyKeyArgument + " argument of " + transactionIDForm
+	case e.TransactionID == nil:
+		txn = r.get("Idempotency-Key")
+	default:
+		txn = mapped
 	}
-	if e.TransactionID == nil {
-		mapped = r.get("Idempotency-Key")
-	}
-	if mapped == "" {
+	if txn == "" {
 		return "", fmt.Errorf("%w: the route's call carries no Idempotency-Key header, and its entry gives none", decisions.ErrTransactionIDRequired)
 	}
-	return mapped, nil
+	if problem := transactionIDProblem(txn); problem != "" {
+		text := "the call's transaction id is invalid; " + hint
+		if mapped != "" {
+			// The map's own expression gave it: the caller cannot choose another.
+			text = "the call's transaction id, as the gateway reads it from the call, is not " + transactionIDForm
+		}
+		return "", &invalidCall{text: text, cause: errors.New(problem)}
+	}
+	return txn, nil
+}
+
+// maxTransactionID is the longest transaction id the decision route takes.
+const maxTransactionID = 128
+
+// transactionIDForm is what the decision route takes as a transaction id.
+const transactionIDForm = "1 to 128 printable ASCII characters"
+
+// transactionIDProblem is why the decision route would refuse a transaction
+// id that is not empty, as longer than 128 characters or not printable
+// ASCII; "" when it would take it.
+func transactionIDProblem(id string) string {
+	if len(id) > maxTransactionID {
+		return fmt.Sprintf("the transaction id is %d bytes long", len(id))
+	}
+	for i := range len(id) {
+		if id[i] < 0x20 || id[i] > 0x7e {
+			return "the transaction id holds a character that is not printable ASCII"
+		}
+	}
+	return ""
 }
 
 // attemptID is transaction_id: attempt's id, new for each Check, so a retry
@@ -415,6 +455,31 @@ func (e *evalError) Error() string { return e.field + ": " + e.err.Error() }
 
 func (e *evalError) Unwrap() []error { return []error{e.err, decisions.ErrInvalidRequest} }
 
+// invalidCall is a call that cannot be decided as sent, in words for its
+// caller: GatewayErrorResponse answers ErrInvalidRequest with the error's
+// text, and GatewayToolResultText says it in the tool error, so that text
+// is never an error chain's, which names Tollgate's and pontive-go's own
+// packages and what the caller cannot act on. cause is logged.
+type invalidCall struct {
+	text  string
+	cause error
+}
+
+func (e *invalidCall) Error() string { return e.text }
+
+func (e *invalidCall) Unwrap() error { return decisions.ErrInvalidRequest }
+
+// invalidCallOf is the invalidCall an ErrInvalidRequest is answered as:
+// its own, or a plain one for an error Tollgate did not word, which
+// pontive-go's decisions client raises before it sends anything.
+func invalidCallOf(err error) *invalidCall {
+	var ic *invalidCall
+	if errors.As(err, &ic) {
+		return ic
+	}
+	return &invalidCall{text: "the gateway could not build a decision from the call", cause: err}
+}
+
 // refusal is a decision's or a check's error as Tollgate answers it: the
 // error pontive-go's ErrorResponse and ToolResultText read, and the reason
 // and refused_by it is counted under.
@@ -450,8 +515,9 @@ func refusalOf(err error) refusal {
 	var ev *evalError
 	switch {
 	case errors.As(err, &ev):
-		// The log names the expression, never the value it read.
-		return refusal{err: err, reason: "invalid_request", invalid: true,
+		// The caller is told which of the call's values could not be read,
+		// the log the expression too; neither the value it read.
+		return refusal{err: &invalidCall{text: "the gateway could not read the call's " + ev.field + " from it"}, reason: "invalid_request", invalid: true,
 			why: fmt.Sprintf("the entry's %s, %s, could not be evaluated for the call", ev.field, ev.src)}
 	case errors.Is(err, decisions.ErrTransactionIDRequired):
 		return refusal{err: err, reason: "transaction_id_required"}
@@ -487,7 +553,12 @@ func refusalOf(err error) refusal {
 	case errors.As(err, &apiErr) && apiErr.Code == resourceserver.CodeInvalidToken:
 		return refusalOf(pontiveRefusedToken())
 	case errors.Is(err, decisions.ErrInvalidRequest):
-		return refusal{err: err, reason: "invalid_request", invalid: true}
+		ic := invalidCallOf(err)
+		why := ic.text
+		if ic.cause != nil {
+			why += ": " + ic.cause.Error()
+		}
+		return refusal{err: ic, reason: "invalid_request", invalid: true, why: why}
 	case errors.As(err, &apiErr) && apiErr.StatusCode < http.StatusInternalServerError &&
 		apiErr.StatusCode != http.StatusUnauthorized && apiErr.StatusCode != http.StatusForbidden:
 		// A request Pontive refused as malformed: this build's or the map's

@@ -205,7 +205,7 @@ func TestDecisionOnATool(t *testing.T) {
 	}
 	// An expression that cannot be evaluated: the call is not run.
 	d = denied(t, post(21, `{"amount":3}`), http.StatusOK)
-	if got := toolText(t, d); !strings.Contains(got, "it could not be decided: resource.id:") {
+	if got, want := toolText(t, d), `The tool "pay_invoice" was not run: it could not be decided: the gateway could not read the call's resource.id from it.`; got != want {
 		t.Errorf("tool error %q", got)
 	}
 	if f.pontive.asked() != before {
@@ -892,6 +892,180 @@ func TestApprovalGate(t *testing.T) {
 	}, nil)
 	d = denied(t, f.check(t, checkRequest("POST", "/mcp", auth, toolCall(4, "read_file", `{"path":"a"}`))), http.StatusOK)
 	if got := toolText(t, d); got != `The tool "read_file" was not run: Pontive refused the call to the tool "read_file".` {
+		t.Errorf("tool error %q", got)
+	}
+}
+
+// errorTextMarks are what an error chain's text, or Pontive's own words to
+// Tollgate, would show in an answer: Go package prefixes, a request field's
+// Go name, the decoders' words, and the stand-in's error messages.
+var errorTextMarks = []string{
+	"decisions:", "invalid request:", "pontive:", "approval:", "resourceserver:", "authz:", "management:",
+	"TransactionID", "canonical JSON", "invalid URL escape", "duplicate member",
+	"the token is revoked", "no feature", "the key lacks", "did not answer", "no Customer",
+}
+
+// noErrorText fails when an answer's body carries an error chain's text.
+func noErrorText(t *testing.T, name string, resp *authv3.CheckResponse) {
+	t.Helper()
+	d := resp.GetDeniedResponse()
+	if d == nil {
+		t.Errorf("%s: allowed", name)
+		return
+	}
+	for _, mark := range errorTextMarks {
+		if strings.Contains(d.GetBody(), mark) {
+			t.Errorf("%s: the answer holds %q: %s", name, mark, d.GetBody())
+		}
+	}
+}
+
+// No refusal tells the client an error chain's text: what the caller can
+// fix is said in words of its own, the rest as the SDK says it (D8).
+func TestRefusalsHoldNoErrorText(t *testing.T) {
+	f := newFixture(t, "verify")
+	headers := f.bearer(t, delegated())
+	long := strings.Repeat("k", 129)
+	with := func(name, value string) map[string]string {
+		h := maps.Clone(headers)
+		h[name] = value
+		return h
+	}
+	tool := func(id int, args string) *authv3.CheckRequest {
+		return checkRequest("POST", "/mcp", headers, toolCall(id, "pay_invoice", args))
+	}
+	cases := []struct {
+		name string
+		req  *authv3.CheckRequest
+		// status is the answer's; text the tool error's or the HTTP body's
+		// error message, when the case names one.
+		status int
+		text   string
+	}{
+		{
+			name: "a transaction id too long, on a route", status: http.StatusBadRequest,
+			req:  checkRequest("POST", "/v1/invoices/inv_1/pay", with("idempotency-key", long), ""),
+			text: "the call's transaction id is invalid; send the call again with an Idempotency-Key header of 1 to 128 printable ASCII characters",
+		},
+		{
+			name: "a transaction id not ASCII, on a route", status: http.StatusBadRequest,
+			req:  checkRequest("POST", "/v1/invoices/inv_1/pay", with("idempotency-key", "pay-é"), ""),
+			text: "the call's transaction id is invalid; send the call again with an Idempotency-Key header of 1 to 128 printable ASCII characters",
+		},
+		{
+			name: "a transaction id the map reads, too long", status: http.StatusBadRequest,
+			req:  checkRequest("POST", "/v1/notes/n_1", with("x-request-key", long), ""),
+			text: "the call's transaction id, as the gateway reads it from the call, is not 1 to 128 printable ASCII characters",
+		},
+		{
+			name: "a query that does not decode", status: http.StatusBadRequest,
+			req:  checkRequest("POST", "/v1/invoices/inv_1/pay?a=%zz", with("idempotency-key", "k1"), ""),
+			text: "the call's query string does not decode",
+		},
+		{
+			name: "a path that does not decode", status: http.StatusBadRequest,
+			req: checkRequest("GET", "/v1/%zz", headers, ""),
+		},
+		{
+			name: "an idempotency_key too long, on MCP", status: http.StatusOK,
+			req:  tool(1, `{"invoice_id":"INV-1","idempotency_key":"`+long+`"}`),
+			text: `The tool "pay_invoice" was not run: it could not be decided: the call's transaction id is invalid; call again with an idempotency_key argument of 1 to 128 printable ASCII characters.`,
+		},
+		{
+			name: "an expression that cannot be evaluated, on MCP", status: http.StatusOK,
+			req:  tool(2, `{"amount":3,"idempotency_key":"k2"}`),
+			text: `The tool "pay_invoice" was not run: it could not be decided: the gateway could not read the call's resource.id from it.`,
+		},
+		{
+			name: "arguments that name a member twice, on MCP", status: http.StatusOK,
+			req: tool(3, `{"invoice_id":"INV-1","invoice_id":"INV-2","idempotency_key":"k3"}`),
+			text: `The tool "pay_invoice" was not run: the arguments of the call to the tool "pay_invoice" cannot be digested: ` +
+				`a member is named twice, a number is out of range, or a string is not UTF-8.`,
+		},
+		{
+			name: "a notification with a transaction id too long, on MCP", status: http.StatusBadRequest,
+			req: checkRequest("POST", "/mcp", headers,
+				`{"jsonrpc":"2.0","method":"tools/call","params":{"name":"pay_invoice","arguments":{"invoice_id":"INV-1","idempotency_key":"`+long+`"}}}`),
+			text: "the call's transaction id is invalid; call again with an idempotency_key argument of 1 to 128 printable ASCII characters",
+		},
+	}
+	for _, c := range cases {
+		resp := f.check(t, c.req)
+		noErrorText(t, c.name, resp)
+		d := denied(t, resp, c.status)
+		if c.text == "" {
+			continue
+		}
+		got := ""
+		if c.status == http.StatusOK {
+			got = toolText(t, d)
+		} else if e, ok := jsonBody(t, d)["error"].(map[string]any); ok {
+			got, _ = e["message"].(string)
+			if e["code"] != "invalid_request" {
+				t.Errorf("%s: code %v", c.name, e["code"])
+			}
+		}
+		if got != c.text {
+			t.Errorf("%s:\n%s\nwant\n%s", c.name, got, c.text)
+		}
+	}
+	if n := f.pontive.asked(); n != 0 {
+		t.Errorf("Pontive was asked %d times about calls that cannot be decided", n)
+	}
+	if strings.Contains(f.logs.String(), "INV-2") {
+		t.Errorf("the logs hold an argument: %s", f.logs)
+	}
+
+	// Pontive's own words to Tollgate are not passed on either.
+	headers["idempotency-key"], headers["mcp-session-id"] = "k4", "s1"
+	for _, answer := range []fakeAnswer{
+		apiError(http.StatusUnauthorized, "authentication_error", "invalid_token", "the token is revoked"),
+		apiError(http.StatusBadRequest, "validation_error", "invalid_request", "the transaction id is invalid"),
+		apiError(http.StatusBadRequest, "validation_error", "feature_unknown", "no feature ai_credits"),
+		apiError(http.StatusForbidden, "authorization_error", "permission_denied", "the key lacks sys:billing:check"),
+		apiError(http.StatusUnprocessableEntity, "validation_error", "customer_unresolved", "no Customer for org_acme"),
+		apiError(http.StatusServiceUnavailable, "internal_error", "authorization_unavailable", "identity did not answer"),
+		apiError(http.StatusServiceUnavailable, "internal_error", "entitlement_unavailable", "billing did not answer"),
+	} {
+		f.pontive.answers(func(map[string]any) fakeAnswer { return answer }, func(map[string]any) fakeAnswer { return answer }, nil)
+		name := fmt.Sprintf("Pontive's %d %v", answer.status, answer.body)
+		noErrorText(t, name+", a decision on a route", f.check(t, checkRequest("POST", "/v1/invoices/inv_1/pay", headers, "")))
+		noErrorText(t, name+", a decision on MCP", f.check(t, tool(5, `{"invoice_id":"INV-1"}`)))
+		noErrorText(t, name+", an action check on a route", f.check(t, checkRequest("GET", "/v1/invoices/inv_9", headers, "")))
+		noErrorText(t, name+", an action check on MCP", f.check(t, checkRequest("POST", "/mcp", headers, toolCall(6, "get_invoice", `{"invoice_id":"INV-1"}`))))
+	}
+}
+
+// The approval gate's refusals are answered in Tollgate's words where the
+// SDK's gate would name an error: a token Pontive refused, and arguments
+// that cannot be digested.
+func TestApprovalGateHoldsNoErrorText(t *testing.T) {
+	is := newIssuer(t)
+	f := newFixtureFor(t, is, fmt.Sprintf("version: 1\nresource: %s\nissuers: [%s]\napi_id: api_files\nmcp:\n  path: /mcp\n", resource, is.url), nil)
+	f.pontive.apiID, f.pontive.identifier = "api_files", resource
+	f.pontive.scopes = []map[string]any{{"key": "files:read", "origin": "tool_import", "tools": []map[string]any{{"name": "read_file"}}}}
+	auth := f.bearer(t, map[string]any{"approval_scopes": "files:read"})
+
+	f.pontive.answers(nil, func(map[string]any) fakeAnswer {
+		return apiError(http.StatusBadRequest, "validation_error", "invalid_token", "the token is revoked")
+	}, nil)
+	resp := f.check(t, checkRequest("POST", "/mcp", auth, toolCall(1, "read_file", `{"path":"a"}`)))
+	noErrorText(t, "Pontive refusing the token", resp)
+	d := denied(t, resp, http.StatusUnauthorized)
+	if body := jsonBody(t, d); body["error"] != "invalid_token" || body["error_description"] != "Pontive did not accept the token" {
+		t.Errorf("body %s", d.GetBody())
+	}
+	if challenge := headerValue(d.GetHeaders(), "www-authenticate"); !strings.Contains(challenge, `error="invalid_token"`) {
+		t.Errorf("challenge %q", challenge)
+	}
+	if !strings.Contains(f.logs.String(), "the token is revoked") {
+		t.Errorf("the log does not say why: %s", f.logs)
+	}
+
+	resp = f.check(t, checkRequest("POST", "/mcp", auth, toolCall(2, "read_file", `{"path":"a","path":"b"}`)))
+	noErrorText(t, "arguments that name a member twice", resp)
+	if got, want := toolText(t, denied(t, resp, http.StatusOK)), `The tool "read_file" was not run: the arguments of the call to the tool "read_file" cannot be digested: `+
+		`a member is named twice, a number is out of range, or a string is not UTF-8.`; got != want {
 		t.Errorf("tool error %q", got)
 	}
 }

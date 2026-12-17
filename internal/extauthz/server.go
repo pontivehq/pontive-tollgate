@@ -278,6 +278,9 @@ func (s *Server) checkRoute(ctx context.Context, r *request) (*authv3.CheckRespo
 	c := &call{entry: &route.Entry, vars: varsOf(r, p)}
 	c.vars.Route = params
 	if c.what, err = routeCall(r, route, params); err != nil {
+		if errors.Is(err, decisions.ErrInvalidRequest) {
+			err = &invalidCall{text: "the call's query string does not decode", cause: err}
+		}
 		return s.refuseCall(r, p, c, err), nil
 	}
 	return s.decide(ctx, r, p, c)
@@ -358,9 +361,8 @@ func (s *Server) checkTool(ctx context.Context, r *request, p *resourceserver.Pr
 	c.vars.ToolName, c.vars.Arguments = tc.Name, tc.Arguments
 	// Arguments that name a member twice are read one way here and maybe
 	// another by the tool: refused before any expression reads them.
-	if _, err := resourceserver.ArgumentsDigest(tc.Arguments); err != nil {
-		return s.answerRefusal(r, p, entry, tc.Name, msg.ID, refusalOf(s.insufficientPermission(
-			fmt.Sprintf("the arguments of the call to the tool %q cannot be digested: %v", tc.Name, err)))), nil
+	if !digestible(tc.Arguments) {
+		return s.answerRefusal(r, p, entry, tc.Name, msg.ID, refusalOf(s.undigestable(tc.Name))), nil
 	}
 	return s.decide(ctx, r, p, c)
 }
@@ -452,11 +454,56 @@ func (s *Server) gateTool(ctx context.Context, p *resourceserver.Principal, name
 		return false, &r, nil
 	}
 	// A refusal of scope, or the approval gate's.
-	if refused := check.Err(); refused != nil {
+	if refused := s.gateRefusal(check, name, arguments); refused != nil {
 		r := refusalOf(refused)
+		if check.Refusal != nil && check.Refusal.Status == http.StatusUnauthorized {
+			// The log keeps what Pontive said; the client is not told.
+			r.why = check.Refusal.Error()
+		}
 		return false, &r, nil
 	}
 	return check.ApprovalScope != "", nil, nil
+}
+
+// gateRefusal is the tool gate's refusal as Tollgate answers it, nil when it
+// let the call through: the SDK's, but in words of Tollgate's own where the
+// SDK's would carry an error's text to the client: a token Pontive refused,
+// and arguments that cannot be digested.
+func (s *Server) gateRefusal(check *resourceserver.ToolCheck, name string, arguments json.RawMessage) error {
+	be := check.Refusal
+	switch {
+	case be == nil:
+		return check.Err()
+	case be.Status == http.StatusUnauthorized:
+		// The token was verified here, so only Pontive refuses it at the
+		// gate. The challenge is the gate's.
+		return &resourceserver.BearerError{
+			Status: be.Status, Code: resourceserver.CodeInvalidToken, WWWAuthenticate: be.WWWAuthenticate,
+			Description: pontiveRefusedToken().Description,
+		}
+	case be.Code == resourceserver.CodeInsufficientPermission:
+		// The gate refuses arguments it cannot digest before it asks
+		// Pontive anything.
+		if !digestible(arguments) {
+			return s.undigestable(name)
+		}
+	}
+	return be
+}
+
+// digestible is whether a tool call's arguments can be digested. Why not
+// is never said: the error may quote an argument.
+func digestible(arguments json.RawMessage) bool {
+	_, err := resourceserver.ArgumentsDigest(arguments)
+	return err == nil
+}
+
+// undigestable is the refusal of a tool call whose arguments cannot be
+// digested, 403 insufficient_permission as the SDK's tool gate refuses one:
+// arguments read two ways must not bind one decision or one approval.
+func (s *Server) undigestable(tool string) *resourceserver.BearerError {
+	return s.insufficientPermission(fmt.Sprintf("the arguments of the call to the tool %q cannot be digested: "+
+		"a member is named twice, a number is out of range, or a string is not UTF-8", tool))
 }
 
 // insufficientPermission is the 403 of a call Tollgate refuses as the

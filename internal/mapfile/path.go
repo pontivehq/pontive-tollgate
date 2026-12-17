@@ -47,7 +47,8 @@ func SplitPath(target string) ([]string, error) {
 		}
 		s, err := url.PathUnescape(raw)
 		if err != nil {
-			return nil, fmt.Errorf("%w: %w", ErrPath, err)
+			// Said in Tollgate's words: the client is answered with it.
+			return nil, fmt.Errorf("%w: it holds a bad percent-encoding", ErrPath)
 		}
 		if s == "." || s == ".." {
 			return nil, fmt.Errorf("%w: it holds a dot segment", ErrPath)
