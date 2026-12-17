@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.1.2](https://github.com/pontivehq/tollgate/compare/v0.1.1...v0.1.2) (2026-12-17)
+
+
+### Bug Fixes
+
+* answer within -decision-timeout when the gateway sends no deadline, and retry consume_busy only while it allows ([ee2f243](https://github.com/pontivehq/tollgate/commit/ee2f2437c0eac8c57c876a1cc369f5e42d2c8d26))
+* **deps:** pontive-go v0.23.7, whose session transaction id is hashed so agentgateway's long session ids fit ([e238ee8](https://github.com/pontivehq/tollgate/commit/e238ee8036bea60408dc3d01a44684d2a4b0c835))
+* no refusal carries an error's text, an invalid transaction id said in the caller's terms ([7d8dac3](https://github.com/pontivehq/tollgate/commit/7d8dac3b16d7a6d084ff440202b01e7bb9e1b9b3))
+* read the check's reason, an unreachable check, pending late writes and the route call from pontive-go v0.23.6 ([17a79f1](https://github.com/pontivehq/tollgate/commit/17a79f14faf06f6ed5b0eba55bb77b16af75500c))
+
 ## [0.1.1](https://github.com/pontivehq/tollgate/compare/v0.1.0...v0.1.1) (2026-12-17)
 
 
