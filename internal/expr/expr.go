@@ -196,10 +196,21 @@ type Vars struct {
 	// Arguments are the tool's arguments as sent, a JSON object; {} when
 	// empty.
 	Arguments json.RawMessage
+
+	// act is the activation, read once for every expression of the call.
+	act    map[string]any
+	actErr error
 }
 
-// activation is vars as CEL reads them.
+// activation is vars as CEL reads them, read on the first call.
 func (v *Vars) activation() (map[string]any, error) {
+	if v.act == nil && v.actErr == nil {
+		v.act, v.actErr = v.read()
+	}
+	return v.act, v.actErr
+}
+
+func (v *Vars) read() (map[string]any, error) {
 	headers := v.Headers
 	if headers == nil {
 		headers = map[string]string{}
@@ -255,6 +266,13 @@ func (p *Program) EvalString(vars *Vars) (string, error) {
 		return "", fmt.Errorf("%s: produced %s, not a string", p.src, out.Type().TypeName())
 	}
 	return s, nil
+}
+
+// IsMissing is whether err is an evaluation that read something the call
+// does not carry: a header, an argument or a claim, which CEL answers "no
+// such key".
+func IsMissing(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "no such key")
 }
 
 // decimal is a quantity as the decision route takes it.

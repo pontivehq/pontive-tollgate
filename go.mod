@@ -6,7 +6,7 @@ require (
 	cel.dev/cel-go v0.33.5
 	github.com/envoyproxy/go-control-plane/envoy v1.40.1-0.20261014170222-9c4befd3c419
 	github.com/go-jose/go-jose/v4 v4.1.9
-	github.com/pontivehq/pontive-go v0.23.4
+	github.com/pontivehq/pontive-go v0.23.5
 	github.com/prometheus/client_golang v1.25.0
 	github.com/prometheus/client_model v0.6.3
 	go.opentelemetry.io/otel v1.48.0

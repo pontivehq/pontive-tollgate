@@ -15,7 +15,7 @@ Charging is opt-in per route: an entry with a billing feature is checked and cha
 
 ## Status: under construction
 
-Not released yet. This build verifies tokens, reads MCP calls, holds tools and routes to their scopes, and lets unmapped calls through or refuses them, with metrics, traces, health checks, an image and example manifests. An entry that names a `permission` or a `feature` is not decided yet: Tollgate refuses its calls with `503` and logs why, and never lets them through. Deciding them with Pontive comes next.
+This build verifies tokens, reads MCP calls, holds tools and routes to their scopes, decides the entries you map with Pontive, charging the paid ones, and lets unmapped calls through or refuses them, with metrics, traces, health checks, an image and example manifests.
 
 ## How it works
 
@@ -26,9 +26,42 @@ The gateway calls `envoy.service.auth.v3.Authorization/Check` for each request, 
 3. **The call is read.** On the MCP path, the JSON-RPC body: a `tools/call`'s tool name and arguments, with `Mcp-Method` and `Mcp-Name` held to the body (`400` when they disagree). A 2025-03-26 batch holding a mapped call is refused; methods other than `tools/call` pass on the token alone. Elsewhere, the first route whose method and path template match.
 4. **Scopes first.** A route's `scopes`, every one, or for a tool any scope of the API that lists it. Missing is `403 insufficient_scope`, naming the scopes, which a client steps up from; a tool no scope lists is `403`.
 5. **No entry:** allowed with `unmapped: verify`, the default; refused with `unmapped: deny`.
-6. **An entry with a permission or a feature** is decided by Pontive: a live permission check, and for a paid call a decision that charges it (coming next).
+6. **The approval gate.** A tool the token reaches only through one of its `approval_scopes` is checked with Pontive as the SDKs' gate checks it, bound to the digest of its arguments.
+7. **An entry with a permission** is asked of Pontive on every call, never cached: a check by token on AuthZEN, naming the API's identifier as `audience` so Pontive refuses a token minted for another API too. A permission with no `resource` is decided on the token's organization, or on the instance for a token with none.
+8. **An entry with a feature** is paid: one decision checks the permission and charges the feature in the same request, `consume` mode, with the call's transaction id, its `audience`, and its `call_digest`: the digest of the tool's name and arguments, or of the route's method, path template, path parameters and query, as the SDKs send it. The request bodies are the SDKs', byte for byte.
 
-On an allow, Tollgate removes every `x-pontive-*` header the client sent and sets its own, `x-pontive-sub` and `x-pontive-client-id`, so your backend can trust them behind the gateway. The token is forwarded unchanged. The same values go into the gateway's dynamic metadata, named without the prefix: Envoy's access log reads them as `%DYNAMIC_METADATA(envoy.filters.http.ext_authz:sub)%`, and its rate limits can count per caller with them. A refusal carries the status, headers and body the SDKs answer with.
+A permission that needs a person's approval asks for it, with the entry's `summary`, and for a tool the digest of its arguments; the call is refused until the person approves, then the same call is let through.
+
+### What your backend sees
+
+On an allow, Tollgate removes every `x-pontive-*` header the client sent and sets its own, so your backend can trust them behind the gateway:
+
+| Header | Value |
+|---|---|
+| `x-pontive-sub` | The token's subject. |
+| `x-pontive-actor`, `x-pontive-agent-instance` | The agent behind the call, a delegated token's actor or an agent's own token, and its running copy; absent when no agent made the call. |
+| `x-pontive-org-id` | The token's organization. |
+| `x-pontive-client-id` | The client the token was issued to. |
+| `x-pontive-transaction-id` | A paid call's transaction id. |
+| `x-pontive-decision` | `allowed` when Pontive decided the call, `replayed` for a paid call whose transaction id answered an earlier decision, `verified` for a call let through on its token and scopes alone. |
+
+The token is forwarded unchanged. The same values go into the gateway's dynamic metadata, named without the prefix: Envoy's access log reads them as `%DYNAMIC_METADATA(envoy.filters.http.ext_authz:sub)%`, and its rate limits can count per caller with them.
+
+### Refusals
+
+A refusal carries the status, headers and body the SDKs answer with: `403 insufficient_permission` for a permission not held, `403 approval_required` with the approval's id, URL and `Retry-After`, `402` with the limit for a limit reached, `429` with `Retry-After` when billing stays busy, `422 idempotency_key_reused` or `idempotency_key_exhausted`, `400 transaction_id_required`, and `503 authorization_unavailable` or `entitlement_unavailable` when Pontive does not answer. Nothing is let through that Pontive did not decide.
+
+On the MCP path, as the SDKs' MCP adapters answer, every refusal but a `401` and a `403 insufficient_scope`, which the client acts on, is a `200` JSON-RPC result with `isError: true` and the SDKs' text, so the model reads why its tool was not run: `The tool "pay_invoice" was not run: the agent does not hold the permission.` The gateway passes it to the client as it does any denial. An issuer's key set that cannot be read is still an HTTP `503`: the token was not verified, and no tool call was read.
+
+### Transaction ids and replays
+
+A paid call needs a transaction id, the same on every retry of it, so a retry is not charged twice. On a route it is the `Idempotency-Key` header; on MCP the map's `transaction_id`, else the tool's `idempotency_key` argument, else the session's id and the JSON-RPC request's id, `{Mcp-Session-Id}:{id}`, where the client has a session. Without one the call is refused `400 transaction_id_required`, on MCP a tool error asking for the argument. A retry with the same transaction id is answered with the first decision, `replayed`, and charged nothing; it must be the same call, by its `call_digest`, or it is refused `idempotency_key_reused`, and a transaction id is replayed at most three times within a day, then refused `idempotency_key_exhausted`. An entry with `transaction_id: attempt` takes a new id for every call instead.
+
+Arguments that name a member twice are refused before any expression reads them: the tool might read the other one.
+
+### When billing does not answer
+
+When identity answers and billing does not, a paid call is let through only if its feature's `on_unavailable` is `allow`, as Pontive answered it the last time this Tollgate decided that feature for the same paying organization; otherwise, and for a feature it has not decided for that payer yet, it is refused `503 entitlement_unavailable`. The usage of each call let through is a late write: Tollgate holds it in memory and records it with billing's record-only consume, under the call's transaction id, once billing answers. `tollgate_late_writes_pending` counts them; on `SIGTERM` Tollgate writes those left before it stops, and logs each one it has to give up with its transaction id. When identity does not answer, nothing is let through.
 
 ### Paths
 
@@ -190,7 +223,7 @@ Tollgate's gRPC port is for the gateway alone: every Check it answers can spend 
 - **Kubernetes:** [`deploy/kubernetes`](deploy/kubernetes) is a Kustomization: two replicas spread across nodes with a PodDisruptionBudget, probes on `/readyz` and `/healthz`, a read-only non-root container, the map as a ConfigMap, a Service, and a NetworkPolicy that lets in only your gateway and your Prometheus, and lets out only DNS and HTTPS. Edit `tollgate.yaml` and the NetworkPolicy's selectors, create the Secret holding `PONTIVE_SECRET_KEY` yourself, then `kubectl apply -k deploy/kubernetes`.
 - **Docker Compose:** [`deploy/compose`](deploy/compose) runs Envoy, with the filter above, in front of a sample upstream that echoes what it receives. Edit `tollgate.yaml`, set `PONTIVE_SECRET_KEY`, and `docker compose -f deploy/compose/compose.yaml up`; Envoy listens on `localhost:8080`.
 
-CI runs that Compose file on every push, with Tollgate built from the commit and a stand-in Pontive, through the cases of the conformance plan that need no decision ([`test/envoy`](test/envoy)). The `istio` workflow runs them through Istio on kind as well, weekly, on each release and by hand: Istio's `CUSTOM` action with Tollgate as the mesh's extension provider, through a sidecar and through an ambient waypoint ([`test/istio`](test/istio)).
+CI runs that Compose file on every push, with Tollgate built from the commit and a stand-in Pontive whose decision route answers as the SDKs' shared vectors do, through the cases of the conformance plan a stand-in can prove ([`test/envoy`](test/envoy)). The `istio` workflow runs them through Istio on kind as well, weekly, on each release and by hand: Istio's `CUSTOM` action with Tollgate as the mesh's extension provider, through a sidecar and through an ambient waypoint ([`test/istio`](test/istio)).
 
 ## Operating it
 
@@ -198,24 +231,24 @@ CI runs that Compose file on every push, with Tollgate built from the commit and
 
 | Metric | What it counts |
 |---|---|
-| `tollgate_checks_total{outcome, reason, refused_by, entry}` | Checks answered. `outcome` is `public`, `verified`, `allowed`, `replayed`, `refused`, or `error` for a `5xx` or a Check the gateway gave up on; `reason` is the refusal's code, such as `invalid_token` or `insufficient_scope`; `entry` names the map entry, empty for an unmapped call. |
+| `tollgate_checks_total{outcome, reason, refused_by, entry}` | Checks answered. `outcome` is `public`, `verified`, `allowed`, `replayed`, `refused`, or `error` for a `5xx`, for Pontive not answering, which an MCP call gets as a tool error, or for a Check the gateway gave up on; `reason` is the refusal's code, such as `invalid_token` or `insufficient_scope`; `entry` names the map entry, empty for an unmapped call. |
 | `tollgate_check_duration_seconds{outcome}` | How long a Check took. |
 | `tollgate_checks_in_flight` | Checks being answered. |
-| `tollgate_pontive_requests_total{call, result}` | Requests to Pontive: `call` is `keys`, `scopes`, `metadata`, `check`, `decision` or `other`; `result` the status class, or `error` when no answer came. |
+| `tollgate_pontive_requests_total{call, result}` | Requests to Pontive: `call` is `keys`, `scopes`, `metadata`, `check`, `decision`, the late writes among them, or `other`; `result` the status class, or `error` when no answer came. |
 | `tollgate_pontive_request_duration_seconds{call}` | How long Pontive took. |
 | `tollgate_scopes_refreshes_total{result}`, `tollgate_scopes_last_refresh_timestamp_seconds` | Reads of the API's scopes, and when the last good one was. A failed refresh keeps the last good copy. |
-| `tollgate_late_writes_pending` | Late writes held until Pontive answers. |
+| `tollgate_late_writes_pending` | Late writes held until billing answers. |
 | `tollgate_build_info{version, go_version}` | The build. |
 
 Go's runtime and process metrics come with them. Alert on `outcome="error"`, and on `time() - tollgate_scopes_last_refresh_timestamp_seconds` growing past a few refreshes.
 
-**Health.** `/healthz` answers `200` while the process runs. `/readyz` answers `200` once the gRPC port serves the loaded map and, for an MCP endpoint with `api_id`, once the API's scopes have been read; until then tool calls are refused `503`, and Tollgate retries the read with a backoff.
+**Health.** `/healthz` answers `200` while the process runs. `/readyz` answers `200` once the gRPC port serves the loaded map and, for an MCP endpoint with `api_id`, once the API's scopes have been read; until then tool calls are refused as Pontive unavailable, `authorization_unavailable`, and Tollgate retries the read with a backoff.
 
 **Logs** are JSON lines on stdout: one per refusal and per failure, with the method, the path without its query, the status, why, the entry, and the caller's `sub` and actor. Never the token, and never a tool's arguments.
 
 **Traces** are sent over OTLP when the standard environment names an endpoint, `OTEL_EXPORTER_OTLP_ENDPOINT` or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`; otherwise Tollgate opens no connection for them. `OTEL_EXPORTER_OTLP_PROTOCOL` is `http/protobuf`, the default, or `grpc`; the exporter reads the rest of the `OTEL_*` variables, headers and TLS included, and `OTEL_SERVICE_NAME` defaults to `tollgate`. Each Check is a span joined to the gateway's `traceparent`, and each request to Pontive a child span that carries the trace on.
 
-**Stopping.** On `SIGTERM` Tollgate stops being ready, stops taking Checks, answers the ones in flight, then drains what they left behind. A second signal stops it at once. The Kubernetes example sleeps 5 seconds in `preStop` first, so the gateway stops sending Checks before Tollgate stops taking them.
+**Stopping.** On `SIGTERM` Tollgate stops being ready, stops taking Checks, answers the ones in flight, then writes the late writes they left behind, within the drain's deadline. A second signal stops it at once. The Kubernetes example sleeps 5 seconds in `preStop` first, so the gateway stops sending Checks before Tollgate stops taking them.
 
 ## Verifying the image
 

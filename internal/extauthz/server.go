@@ -4,14 +4,16 @@
 //
 // Per request (§6.1): public paths pass; the token is verified locally;
 // on the MCP path the JSON-RPC body is read and a tools/call held to the
-// scopes that list its tool; elsewhere the route is matched by method and
-// path template. An unmapped call needs only that, unless the map says
-// unmapped: deny. A mapped entry that asks Pontive, a permission or a
-// feature, is not decided by this build yet: it is refused 503.
+// scopes that list its tool, and to the approval gate when the token
+// reaches it through an approval scope; elsewhere the route is matched by
+// method and path template. An unmapped call needs only that, unless the
+// map says unmapped: deny. An entry with a permission is asked of Pontive
+// on every call, and one with a feature is decided and charged (decide.go).
 package extauthz
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -21,6 +23,7 @@ import (
 
 	authv3 "github.com/envoyproxy/go-control-plane/envoy/service/auth/v3"
 	pontive "github.com/pontivehq/pontive-go"
+	"github.com/pontivehq/pontive-go/decisions"
 	"github.com/pontivehq/pontive-go/management"
 	"github.com/pontivehq/pontive-go/resourceserver"
 	"go.opentelemetry.io/otel/trace"
@@ -68,6 +71,9 @@ type Server struct {
 	rs      *resourceserver.ResourceServer
 	logger  *slog.Logger
 	maxBody int64
+	// d decides the map's entries with Pontive; nil for a map whose entries
+	// need only the token.
+	d *decider
 
 	// client makes every request to Pontive, counted and traced.
 	client  *http.Client
@@ -96,6 +102,7 @@ func New(m *mapfile.Map, opts Options) (*Server, error) {
 		Logger:        logger,
 	}
 	key := strings.TrimSpace(opts.SecretKey)
+	var d *decider
 	switch {
 	case key == "" && m.APIID != "":
 		return nil, fmt.Errorf("the map names api_id, whose scopes are read with the decision key: set %s", pontive.EnvSecretKey)
@@ -117,6 +124,12 @@ func New(m *mapfile.Map, opts Options) (*Server, error) {
 			cfg.MetadataFetch = &resourceserver.MetadataFetch{APIID: m.APIID, Credential: credential, ManagementURL: managementURL}
 		}
 		cfg.Approvals = &resourceserver.Approvals{Credential: credential, ManagementURL: managementURL, APIID: m.APIID}
+		if m.Decides() {
+			var err error
+			if d, err = newDecider(credential, managementURL, client, logger, opts.Metrics); err != nil {
+				return nil, err
+			}
+		}
 	}
 	rs, err := resourceserver.New(cfg)
 	if err != nil {
@@ -126,7 +139,7 @@ func New(m *mapfile.Map, opts Options) (*Server, error) {
 	if maxBody <= 0 {
 		maxBody = DefaultMaxBodyBytes
 	}
-	return &Server{m: m, rs: rs, logger: logger, maxBody: maxBody, client: client, metrics: opts.Metrics, tracer: tracer}, nil
+	return &Server{m: m, rs: rs, logger: logger, maxBody: maxBody, d: d, client: client, metrics: opts.Metrics, tracer: tracer}, nil
 }
 
 // Register registers the server's Authorization service.
@@ -167,7 +180,7 @@ func (s *Server) check(ctx context.Context, r *request) (*authv3.CheckResponse, 
 		}), r.badPath), nil
 	}
 	if s.public(r) {
-		return allow(r, nil), nil
+		return allow(r, nil, nil), nil
 	}
 	if s.m.IsMCPPath(r.segments) {
 		return s.checkMCP(ctx, r)
@@ -207,7 +220,7 @@ func (s *Server) verify(ctx context.Context, r *request, scopes []string) (*reso
 }
 
 func (s *Server) checkRoute(ctx context.Context, r *request) (*authv3.CheckResponse, error) {
-	route, _ := s.m.MatchRoute(r.method, r.segments)
+	route, params := s.m.MatchRoute(r.method, r.segments)
 	var scopes []string
 	if route != nil {
 		scopes = route.Scopes
@@ -220,12 +233,15 @@ func (s *Server) checkRoute(ctx context.Context, r *request) (*authv3.CheckRespo
 	switch {
 	case route == nil && s.m.Unmapped == mapfile.UnmappedDeny:
 		return s.refuse(r, p, "", s.unmappedRoute(), "unmapped route"), nil
-	case route == nil:
-		return allow(r, p), nil
-	case route.Decides():
-		return s.notYet(r, p, &route.Entry), nil
+	case route == nil || !route.Decides():
+		return allow(r, p, nil), nil
 	}
-	return allow(r, p), nil
+	c := &call{entry: &route.Entry, vars: varsOf(r, p)}
+	c.vars.Route = params
+	if c.what, err = routeCall(r, route, params); err != nil {
+		return s.refuseCall(r, p, c, err), nil
+	}
+	return s.decide(ctx, r, p, c)
 }
 
 func (s *Server) checkMCP(ctx context.Context, r *request) (*authv3.CheckResponse, error) {
@@ -236,7 +252,7 @@ func (s *Server) checkMCP(ctx context.Context, r *request) (*authv3.CheckRespons
 	// Only a POST carries a JSON-RPC request; a GET stream or a DELETE
 	// ending a session calls no tool.
 	if r.method != http.MethodPost {
-		return allow(r, p), nil
+		return allow(r, p, nil), nil
 	}
 	if resp, why := s.body(r); resp != nil {
 		return s.refuse(r, p, "", resp, why), nil
@@ -253,40 +269,61 @@ func (s *Server) checkMCP(ctx context.Context, r *request) (*authv3.CheckRespons
 		return s.checkBatch(ctx, r, p, msgs)
 	}
 	msg := msgs.Messages[0]
-	if err := resourceserver.CheckMCPHeaders(mcpHeaders(r.header, msg), msg); err != nil {
+	// Mcp-Method and Mcp-Name, each whenever the client sent it, are held
+	// to the body, so no header a later reader might trust disagrees with
+	// the call Tollgate decided (pontive-spec 58 D6).
+	if err := resourceserver.CheckMCPHeaders(r.header, msg); err != nil {
 		return s.refuse(r, p, "", resourceserver.ErrorResponse(err), err.Error()), nil
 	}
 	// Methods other than tools/call pass on the token alone.
 	if msg.ToolCall == nil {
-		return allow(r, p), nil
+		return allow(r, p, nil), nil
 	}
-	if resp, entry, why, err := s.checkTool(ctx, p, msg.ToolCall.Name); resp != nil || err != nil {
-		if err != nil {
-			return nil, err
-		}
-		return s.refuse(r, p, entry, resp, why), nil
-	}
-	if e := s.m.MCP.Tools[msg.ToolCall.Name]; e != nil {
-		r.entry = e.Name
-		if e.Decides() {
-			return s.notYet(r, p, e), nil
-		}
-	}
-	return allow(r, p), nil
+	return s.checkTool(ctx, r, p, msg)
 }
 
-// mcpHeaders are the headers CheckMCPHeaders holds to the body. It checks
-// Mcp-Name only beside Mcp-Method, as MCP 2026-07-28 clients send them; an
-// Mcp-Name sent alone is held to the body too, as if Mcp-Method named the
-// body's method, so no header a later reader might trust disagrees with
-// the call Tollgate decided (pontive-spec 58 D6).
-func mcpHeaders(h http.Header, msg resourceserver.MCPMessage) http.Header {
-	if len(h.Values("Mcp-Method")) > 0 || len(h.Values("Mcp-Name")) == 0 {
-		return h
+// checkTool decides one tools/call: its scopes and the approval gate, then
+// its entry. A refusal other than 401 and 403 insufficient_scope is a 200
+// tool error, in the SDK's words (D8).
+func (s *Server) checkTool(ctx context.Context, r *request, p *resourceserver.Principal, msg resourceserver.MCPMessage) (*authv3.CheckResponse, error) {
+	tc := msg.ToolCall
+	e := s.m.MCP.Tools[tc.Name]
+	entry := ""
+	if e != nil {
+		entry = e.Name
+		r.entry = entry
 	}
-	h = h.Clone()
-	h.Set("Mcp-Method", msg.Method)
-	return h
+	gated, ref, err := s.gateTool(ctx, p, tc.Name, tc.Arguments)
+	if err != nil {
+		return nil, err
+	}
+	if ref != nil {
+		return s.answerRefusal(r, p, entry, tc.Name, msg.ID, *ref), nil
+	}
+	if e == nil || !e.Decides() {
+		var d *decided
+		if gated {
+			d = &decided{outcome: observe.OutcomeAllowed}
+		}
+		return allow(r, p, d), nil
+	}
+	c := &call{
+		entry:   e,
+		vars:    varsOf(r, p),
+		what:    decisions.Call{Name: tc.Name, Arguments: tc.Arguments},
+		tool:    tc.Name,
+		args:    tc.Arguments,
+		id:      msg.ID,
+		session: r.get("Mcp-Session-Id"),
+	}
+	c.vars.ToolName, c.vars.Arguments = tc.Name, tc.Arguments
+	// Arguments that name a member twice are read one way here and maybe
+	// another by the tool: refused before any expression reads them.
+	if _, err := resourceserver.ArgumentsDigest(tc.Arguments); err != nil {
+		return s.answerRefusal(r, p, entry, tc.Name, msg.ID, refusalOf(s.insufficientPermission(
+			fmt.Sprintf("the arguments of the call to the tool %q cannot be digested: %v", tc.Name, err)))), nil
+	}
+	return s.decide(ctx, r, p, c)
 }
 
 // body refuses an MCP body Tollgate cannot read whole: over the limit, or
@@ -306,27 +343,35 @@ func (s *Server) body(r *request) (*pontive.Response, string) {
 	return nil, ""
 }
 
-// checkBatch holds a 2025-03-26 batch's tool calls to their scopes. One
-// answer cannot carry a decision per call, so a batch holding a call the
-// map decides is refused (pontive-spec 58 D6).
+// checkBatch holds a 2025-03-26 batch's tool calls to their scopes, and to
+// the approval gate. One answer cannot carry a decision per call, so a
+// batch holding a mapped call is refused (pontive-spec 58 D6), and a
+// refusal is an HTTP answer, as the SDK answers a batch.
 func (s *Server) checkBatch(ctx context.Context, r *request, p *resourceserver.Principal, msgs resourceserver.MCPMessages) (*authv3.CheckResponse, error) {
 	if len(r.header.Values("Mcp-Method")) > 0 || len(r.header.Values("Mcp-Name")) > 0 {
 		return s.refuse(r, p, "", jsonrpcError(http.StatusBadRequest, codeHeaderMismatch,
 			"Header mismatch: a batch carries no Mcp-Method or Mcp-Name header"), "MCP headers on a batch"), nil
 	}
+	gated := false
 	for _, m := range msgs.ToolCalls() {
 		if e := s.m.MCP.Tools[m.ToolCall.Name]; e != nil {
 			return s.refuse(r, p, e.Name, jsonrpcError(http.StatusBadRequest, codeInvalidRequest,
 				"Invalid Request: a batch holding a call to the tool "+m.ToolCall.Name+", which this gateway decides, is refused; send each call on its own"), "a batch holding a mapped call"), nil
 		}
-		if resp, entry, why, err := s.checkTool(ctx, p, m.ToolCall.Name); resp != nil || err != nil {
-			if err != nil {
-				return nil, err
-			}
-			return s.refuse(r, p, entry, resp, why), nil
+		passed, ref, err := s.gateTool(ctx, p, m.ToolCall.Name, m.ToolCall.Arguments)
+		if err != nil {
+			return nil, err
 		}
+		if ref != nil {
+			return s.answerRefusal(r, p, "", "", nil, *ref), nil
+		}
+		gated = gated || passed
 	}
-	return allow(r, p), nil
+	var d *decided
+	if gated {
+		d = &decided{outcome: observe.OutcomeAllowed}
+	}
+	return allow(r, p, d), nil
 }
 
 // JSON-RPC error codes, and MCP's for a header that disagrees with the body.
@@ -335,77 +380,77 @@ const (
 	codeHeaderMismatch = -32020
 )
 
-// checkTool holds a tool call to the scopes that list the tool (pontive-spec
-// 58 §6.1 step 5) and to unmapped: deny: a refusal, nil when it passes; err
-// is ctx's. A refusal of scope is an HTTP 401 or 403, which MCP clients act
-// on (D8).
-func (s *Server) checkTool(ctx context.Context, p *resourceserver.Principal, name string) (resp *pontive.Response, entry, why string, err error) {
-	e := s.m.MCP.Tools[name]
-	if e != nil {
-		entry = e.Name
+// gateTool holds a tool call to the scopes that list the tool (pontive-spec
+// 58 §6.1 step 5) and to unmapped: deny; and when the token reaches the
+// tool through a scope in its approval_scopes, to the approval gate's
+// action check, with the arguments' digest (51 §10.2, §6.1 step 6). gated
+// is whether Pontive was asked and allowed it; ref is the refusal, nil when
+// it passes; err is ctx's.
+func (s *Server) gateTool(ctx context.Context, p *resourceserver.Principal, name string, arguments json.RawMessage) (gated bool, ref *refusal, err error) {
+	if s.m.MCP.Tools[name] == nil && s.m.Unmapped == mapfile.UnmappedDeny {
+		return false, &refusal{err: s.unmappedTool(name), reason: resourceserver.CodeInsufficientScope, http: true, why: "unmapped tool"}, nil
 	}
-	if e == nil && s.m.Unmapped == mapfile.UnmappedDeny {
-		return s.unmappedTool(name), "", "unmapped tool", nil
-	}
-	byTool, err := s.rs.ScopesByTool(ctx)
-	if err != nil {
+	if _, err := s.rs.ScopesByTool(ctx); err != nil {
 		if ctx.Err() != nil {
-			return nil, "", "", ctx.Err()
+			return false, nil, ctx.Err()
 		}
-		return resourceserver.ErrorResponse(err), entry, "the API's scopes could not be read, and tool calls are refused until they are: " + err.Error(), nil
+		u := &decisions.UnavailableError{Half: decisions.HalfAuthorization, Err: err}
+		return false, &refusal{err: u, reason: "authorization_unavailable", failed: true,
+			why: "the API's scopes could not be read, and tool calls are refused until they are: " + err.Error()}, nil
 	}
-	// A call that reaches the tool through a scope in the token's
-	// approval_scopes needs the approval gate's action check with Pontive
-	// (pontive-spec 51 §10.2), which this build does not make yet.
-	for _, scope := range byTool[name] {
-		if p.HasScope(scope) && slices.Contains(p.ApprovalScopes, scope) {
-			return notYetResponse(), entry, notYetWhy + ": the call needs the approval gate's check", nil
-		}
+	callCtx, cancel := answerInTime(ctx)
+	check, err := s.rs.CheckToolCall(callCtx, p, name, arguments)
+	cancel()
+	if ctx.Err() != nil {
+		return false, nil, ctx.Err()
 	}
-	// No approval scope is held, so CheckToolCall tests scopes only and
-	// asks Pontive nothing.
-	check, err := s.rs.CheckToolCall(ctx, p, name, nil)
 	if err != nil {
-		if ctx.Err() != nil {
-			return nil, "", "", ctx.Err()
-		}
-		return resourceserver.ErrorResponse(err), entry, "the tool call could not be checked: " + err.Error(), nil
+		r := refusalOf(err)
+		r.why = "the tool call could not be checked: " + err.Error()
+		return false, &r, nil
 	}
-	// A refusal of scope, or, were an approval asked, the approval's.
-	if refusal := check.Err(); refusal != nil {
-		return resourceserver.ErrorResponse(refusal), entry, refusal.Error(), nil
+	// A refusal of scope, or the approval gate's.
+	if refused := check.Err(); refused != nil {
+		r := refusalOf(refused)
+		return false, &r, nil
 	}
-	return nil, "", "", nil
+	return check.ApprovalScope != "", nil, nil
+}
+
+// insufficientPermission is the 403 of a call Tollgate refuses as the
+// SDK's tool gate refuses one: insufficient_permission, naming why.
+func (s *Server) insufficientPermission(why string) *resourceserver.BearerError {
+	challenge := `Bearer error="insufficient_permission"`
+	if u := s.rs.MetadataURL(); u != "" {
+		challenge += ", resource_metadata=" + quote(u)
+	}
+	return &resourceserver.BearerError{
+		Status:          http.StatusForbidden,
+		Code:            resourceserver.CodeInsufficientPermission,
+		WWWAuthenticate: challenge,
+		Description:     why,
+	}
 }
 
 // unmappedRoute is unmapped: deny's answer to a route: 403
 // insufficient_permission, since no scope would let it through.
 func (s *Server) unmappedRoute() *pontive.Response {
-	challenge := `Bearer error="insufficient_permission"`
-	if u := s.rs.MetadataURL(); u != "" {
-		challenge += ", resource_metadata=" + quote(u)
-	}
-	return (&resourceserver.BearerError{
-		Status:          http.StatusForbidden,
-		Code:            resourceserver.CodeInsufficientPermission,
-		WWWAuthenticate: challenge,
-		Description:     "this route is not mapped, and the gateway refuses routes it does not map",
-	}).Response()
+	return s.insufficientPermission("this route is not mapped, and the gateway refuses routes it does not map").Response()
 }
 
 // unmappedTool is unmapped: deny's answer to a tool: a 403 naming no scope,
 // as the SDK refuses a tool no scope lists, since no token could call it.
-func (s *Server) unmappedTool(name string) *pontive.Response {
+func (s *Server) unmappedTool(name string) *resourceserver.BearerError {
 	challenge := "Bearer"
 	if u := s.rs.MetadataURL(); u != "" {
 		challenge += " resource_metadata=" + quote(u)
 	}
-	return (&resourceserver.BearerError{
+	return &resourceserver.BearerError{
 		Status:          http.StatusForbidden,
 		Code:            resourceserver.CodeInsufficientScope,
 		WWWAuthenticate: challenge,
 		Description:     fmt.Sprintf("the tool %q is not mapped, and the gateway refuses tools it does not map", name),
-	}).Response()
+	}
 }
 
 // quote is an auth-param's quoted-string.
@@ -413,30 +458,12 @@ func quote(s string) string {
 	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(s) + `"`
 }
 
-// notYet refuses a call whose entry asks Pontive, a permission or a
-// feature: this build does not ask yet, and a call it cannot decide is
-// never let through.
-func (s *Server) notYet(r *request, p *resourceserver.Principal, e *mapfile.Entry) *authv3.CheckResponse {
-	return s.refuse(r, p, e.Name, notYetResponse(), fmt.Sprintf("%s: the entry at line %d asks Pontive for a permission or a feature", notYetWhy, e.Line))
-}
-
-// notYetWhy starts the log line of a call refused because this build does
-// not ask Pontive yet.
-const notYetWhy = "not implemented yet, so the call is refused"
-
-func notYetResponse() *pontive.Response {
-	return jsonResponse(http.StatusServiceUnavailable, map[string]string{
-		"error":             "temporarily_unavailable",
-		"error_description": "this call is decided by Pontive, which this build of Tollgate does not ask yet",
-	})
-}
-
 // refuse is a denial with resp, logged: one line per refusal, an error for
-// a 5xx, which is the operator's to fix or to watch. Never the token or a
-// tool's arguments.
+// a 5xx or a failure answered as a tool error, which is the operator's to
+// fix or to watch. Never the token or a tool's arguments.
 func (s *Server) refuse(r *request, p *resourceserver.Principal, entry string, resp *pontive.Response, why string) *authv3.CheckResponse {
 	level := slog.LevelInfo
-	if resp.Status >= http.StatusInternalServerError {
+	if resp.Status >= http.StatusInternalServerError || r.failed {
 		level = slog.LevelError
 	}
 	attrs := []any{"method", r.method, "path", r.path, "status", resp.Status, "reason", why}

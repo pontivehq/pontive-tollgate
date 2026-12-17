@@ -33,7 +33,7 @@ issuers: [%s]
 unmapped: %s
 scopes:
   - key: invoices:read
-    tools: [{name: list_invoices}]
+    tools: [{name: list_invoices}, {name: get_invoice}]
   - key: invoices:pay
     tools: [{name: pay_invoice}]
   - key: files:read
@@ -48,6 +48,9 @@ mcp:
       resource: { type: invoice, id: mcp.tool.arguments.invoice_id }
       feature: ai_credits
       quantity: "12"
+    get_invoice:
+      permission: invoice_read
+      resource: { type: invoice, id: mcp.tool.arguments.invoice_id }
     list_files: {}
 routes:
   - match: { method: POST, path: "/v1/invoices/{id}/pay" }
@@ -57,6 +60,26 @@ routes:
     feature: ai_credits
   - match: { method: GET, path: /v1/invoices }
     scopes: [invoices:read]
+  - match: { method: GET, path: "/v1/invoices/{id}" }
+    scopes: [invoices:read]
+    permission: invoice_read
+    resource: { type: invoice, id: route.id }
+    summary: '"Read invoice " + route.id'
+  - match: { method: POST, path: "/v1/exports/{id}" }
+    permission: export_run
+    resource: { type: export, id: route.id }
+    feature: ai_credits
+    quantity: "2"
+    transaction_id: attempt
+  - match: { method: POST, path: /v1/settings }
+    permission: settings_manage
+  - match: { method: POST, path: "/v1/notes/{id}" }
+    permission: note_write
+    resource: { type: note, id: route.id }
+    feature: ai_credits
+    quantity: route.id.size()
+    summary: '"Write note " + route.id'
+    transaction_id: request.headers["x-request-key"]
 `
 
 // syncBuffer is a log destination safe for concurrent writes.
@@ -78,28 +101,37 @@ func (b *syncBuffer) String() string {
 }
 
 type fixture struct {
-	is   *issuer
-	srv  *Server
-	logs *syncBuffer
+	is      *issuer
+	pontive *fakePontive
+	srv     *Server
+	logs    *syncBuffer
 }
 
 func newFixture(t *testing.T, unmapped string) *fixture {
 	t.Helper()
 	is := newIssuer(t)
-	m, err := mapfile.Parse("tollgate.yaml", fmt.Appendf(nil, testMap, is.url, unmapped))
+	return newFixtureFor(t, is, fmt.Sprintf(testMap, is.url, unmapped), nil)
+}
+
+// newFixtureFor is a fixture for a map, its server asking a fakePontive;
+// opts, when not nil, may set the metrics and the tracer.
+func newFixtureFor(t *testing.T, is *issuer, mapText string, opts *Options) *fixture {
+	t.Helper()
+	m, err := mapfile.Parse("tollgate.yaml", []byte(mapText))
 	if err != nil {
 		t.Fatal(err)
 	}
-	logs := &syncBuffer{}
-	srv, err := New(m, Options{
-		SecretKey:     "pontive_sk_us_test",
-		ManagementURL: "http://127.0.0.1:1", // never called: nothing here asks Pontive
-		Logger:        slog.New(slog.NewJSONHandler(logs, nil)),
-	})
-	if err != nil {
+	f := &fixture{is: is, pontive: newFakePontive(t), logs: &syncBuffer{}}
+	o := Options{}
+	if opts != nil {
+		o = *opts
+	}
+	o.SecretKey, o.ManagementURL = testKey, f.pontive.url
+	o.Logger = slog.New(slog.NewJSONHandler(f.logs, nil))
+	if f.srv, err = New(m, o); err != nil {
 		t.Fatal(err)
 	}
-	return &fixture{is: is, srv: srv, logs: logs}
+	return f
 }
 
 // checkRequest is a Check for a request; body is sent when not "".
@@ -271,15 +303,15 @@ func TestRoutes(t *testing.T) {
 	// Another spelling of the same route is the same route.
 	denied(t, f.check(t, checkRequest("POST", "/V1//invoices/inv_1/pay/?x=1", f.bearer(t, nil), "")), http.StatusForbidden)
 
-	// With the scope, the entry asks Pontive, which this build does not.
+	// With the scope, the entry is decided by Pontive (decide_test.go).
 	paid := f.bearer(t, map[string]any{"scope": "invoices:pay"})
-	d = denied(t, f.check(t, checkRequest("POST", "/v1/invoices/inv_1/pay", paid, "")), http.StatusServiceUnavailable)
-	if !strings.Contains(d.GetBody(), "does not ask yet") {
-		t.Errorf("body %s", d.GetBody())
+	paid["idempotency-key"] = "k1"
+	ok := allowed(t, f.check(t, checkRequest("POST", "/v1/invoices/inv_1/pay", paid, "")))
+	if got := headerValue(ok.GetHeaders(), "x-pontive-decision"); got != "allowed" {
+		t.Errorf("x-pontive-decision = %q", got)
 	}
-	if !strings.Contains(f.logs.String(), `"level":"ERROR"`) || !strings.Contains(f.logs.String(), "not implemented yet") ||
-		!strings.Contains(f.logs.String(), `"entry":"routes[0] POST /v1/invoices/{id}/pay"`) {
-		t.Errorf("logs: %s", f.logs)
+	if n := f.pontive.asked(); n != 1 {
+		t.Errorf("Pontive was asked %d times", n)
 	}
 
 	// A scopes-only entry, and an unmapped route, need only the token.
@@ -357,14 +389,18 @@ func TestMCP(t *testing.T) {
 		t.Errorf("challenge %q", got)
 	}
 
-	// With its scope, a mapped tool that asks Pontive is not decided yet.
-	denied(t, post(f.bearer(t, map[string]any{"scope": "invoices:pay"}), toolCall(7, "pay_invoice", `{"invoice_id":"INV-1"}`)), http.StatusServiceUnavailable)
-	if !strings.Contains(f.logs.String(), `"entry":"mcp.tools.pay_invoice"`) {
-		t.Errorf("logs: %s", f.logs)
-	}
-	// So is an unmapped call that needs a person's approval.
+	// With its scope, a mapped tool is decided by Pontive (decide_test.go).
+	paid := f.bearer(t, map[string]any{"scope": "invoices:pay"})
+	paid["mcp-session-id"] = "s1"
+	allowed(t, post(paid, toolCall(7, "pay_invoice", `{"invoice_id":"INV-1"}`)))
+	// An unmapped call that needs a person's approval asks the approval
+	// gate, which needs the API's id: with scopes from the file it cannot
+	// ask, and refuses, as the SDK does, with a tool error.
 	gated := f.bearer(t, map[string]any{"approval_scopes": "files:read"})
-	denied(t, post(gated, toolCall(8, "read_file", `{}`)), http.StatusServiceUnavailable)
+	d = denied(t, post(gated, toolCall(8, "read_file", `{}`)), http.StatusOK)
+	if !strings.Contains(d.GetBody(), "approval_unavailable") || !strings.Contains(d.GetBody(), `"isError":true`) {
+		t.Errorf("body %s", d.GetBody())
+	}
 	// A gated scope the call does not reach the tool through changes nothing.
 	allowed(t, post(f.bearer(t, map[string]any{"approval_scopes": "invoices:read"}), toolCall(9, "read_file", `{}`)))
 
@@ -396,7 +432,8 @@ func TestMCP(t *testing.T) {
 	allowed(t, post(headers, toolCall(13, "read_file", `{}`)))
 	headers["mcp-name"] = "list_files"
 	denied(t, post(headers, toolCall(14, "read_file", `{}`)), http.StatusBadRequest)
-	allowed(t, post(headers, `{"jsonrpc":"2.0","id":15,"method":"tools/list"}`))
+	// And on a method that names nothing, it disagrees with the body too.
+	denied(t, post(headers, `{"jsonrpc":"2.0","id":15,"method":"tools/list"}`), http.StatusBadRequest)
 	// A name that is not header-safe is base64-wrapped.
 	headers["mcp-method"] = "tools/call"
 	headers["mcp-name"] = "=?base64?cmVhZF9maWxl?="
@@ -505,7 +542,7 @@ func TestHeaders(t *testing.T) {
 		t.Errorf("x-pontive-sub = %q", got)
 	}
 	// The values set go into the dynamic metadata too, the client's not.
-	if got := resp.GetDynamicMetadata().AsMap(); !maps.Equal(got, map[string]any{"sub": "user_alice", "client_id": "app_123"}) {
+	if got := resp.GetDynamicMetadata().AsMap(); !maps.Equal(got, map[string]any{"sub": "user_alice", "client_id": "app_123", "decision": "verified"}) {
 		t.Errorf("dynamic metadata %v", got)
 	}
 	if got := headerValue(ok.GetHeaders(), "x-pontive-client-id"); got != "app_123" {
@@ -518,7 +555,7 @@ func TestHeaders(t *testing.T) {
 	}
 	// The client's are removed, except those Tollgate overwrites: removing
 	// them too could take Tollgate's away.
-	if got := ok.GetHeadersToRemove(); !slices.Equal(got, []string{"x-pontive-actor", "x-pontive-decision"}) {
+	if got := ok.GetHeadersToRemove(); !slices.Equal(got, []string{"x-pontive-actor"}) {
 		t.Errorf("removed %v", got)
 	}
 
@@ -598,8 +635,8 @@ func TestScopesFromPontive(t *testing.T) {
 		t.Errorf("the API was read %d times; it is cached", n)
 	}
 
-	// An API Pontive will not show: tool calls are refused 503, and the
-	// rest of the API keeps working.
+	// An API Pontive will not show: tool calls are refused, as Pontive
+	// unavailable, a tool error (D8), and the rest of the API keeps working.
 	broken, err := New(m, Options{SecretKey: "pontive_sk_us_other", ManagementURL: mgmt.url, Logger: slog.New(slog.DiscardHandler)})
 	if err != nil {
 		t.Fatal(err)
@@ -608,7 +645,12 @@ func TestScopesFromPontive(t *testing.T) {
 		t.Fatal("primed with a key the API refuses")
 	}
 	f.srv = broken
-	denied(t, f.check(t, checkRequest("POST", "/mcp", f.bearer(t, nil), toolCall(1, "read_file", `{}`))), http.StatusServiceUnavailable)
+	d := denied(t, f.check(t, checkRequest("POST", "/mcp", f.bearer(t, nil), toolCall(1, "read_file", `{}`))), http.StatusOK)
+	if !strings.Contains(d.GetBody(), `The tool \"read_file\" was not run: Pontive could not authorize it right now (authorization_unavailable).`) {
+		t.Errorf("body %s", d.GetBody())
+	}
+	// A batch is answered over HTTP.
+	denied(t, f.check(t, checkRequest("POST", "/mcp", f.bearer(t, nil), "["+toolCall(1, "read_file", `{}`)+"]")), http.StatusServiceUnavailable)
 	allowed(t, f.check(t, checkRequest("GET", "/v1/anything", f.bearer(t, nil), "")))
 }
 

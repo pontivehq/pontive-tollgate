@@ -11,9 +11,18 @@ func (s *Server) ReadsScopes() bool { return s.m.MCP != nil && s.m.APIID != "" }
 // has stopped taking Checks and every Check in flight has been answered:
 // called once, on SIGTERM, within ctx's deadline.
 //
-// The late writes Tollgate holds while Pontive's billing is unreachable
-// (pontive-spec 58 D12) are flushed here, and Metrics.LateWritesPending
-// counts them down. Nothing is held yet, so there is nothing to flush.
+// What it finishes are the late writes (pontive-spec 58 D12): the usage of
+// each call let through while billing did not answer, by its feature's
+// on_unavailable, which pontive-go's decisions client holds in memory and
+// retries until billing records it. Metrics.LateWritesPending counts them
+// down. When ctx ends first, those still unsent are given up, each logged
+// with its transaction id, and Drain returns ctx's error.
 func (s *Server) Drain(ctx context.Context) error {
-	return nil
+	if s.d == nil {
+		return nil
+	}
+	if n := s.d.late.pending(); n > 0 {
+		s.logger.Info("writing the late writes held in memory before stopping", "pending", n)
+	}
+	return s.d.decisions.Close(ctx)
 }

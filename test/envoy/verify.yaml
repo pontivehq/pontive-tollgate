@@ -1,5 +1,6 @@
-# The gateway tests' map, unmapped: verify: the stand-in issuer, and the
-# API's scopes read from the stand-in management API.
+# The gateway tests' map, unmapped: verify: the stand-in issuer, the API's
+# scopes read from the stand-in management API, and entries the stand-in
+# decides as each resource id asks (test/standin/decide.go).
 version: 1
 resource: https://api.acme.test/mcp
 issuers: [http://standin:8080]
@@ -14,6 +15,10 @@ mcp:
       resource: { type: invoice, id: mcp.tool.arguments.invoice_id }
       feature: ai_credits
       quantity: "12"
+      summary: '"Pay invoice " + mcp.tool.arguments.invoice_id'
+    get_invoice:
+      permission: invoice_read
+      resource: { type: invoice, id: mcp.tool.arguments.invoice_id }
     list_files: {}
 
 routes:
@@ -24,3 +29,12 @@ routes:
     feature: ai_credits
   - match: { method: GET, path: /v1/invoices }
     scopes: [invoices:read]
+  - match: { method: GET, path: "/v1/invoices/{id}" }
+    scopes: [invoices:read]
+    permission: invoice_read
+    resource: { type: invoice, id: route.id }
+  - match: { method: POST, path: "/v1/exports/{id}" }
+    permission: export_run
+    resource: { type: export, id: route.id }
+    feature: ai_credits
+    transaction_id: attempt

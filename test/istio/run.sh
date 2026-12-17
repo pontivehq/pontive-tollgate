@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The gateway tests through Istio on kind (pontive-spec 58 section 10): the
-# cases need no decision from Pontive, run from a pod in the cluster, first
+# cases a stand-in Pontive can prove, run from a pod in the cluster, first
 # through a sidecar, then through an ambient waypoint, then with Tollgate
 # stopped, which each must fail closed on. After each of the first two, the
 # proxy's access log must hold Tollgate's dynamic metadata.

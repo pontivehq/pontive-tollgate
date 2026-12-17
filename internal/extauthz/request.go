@@ -39,8 +39,10 @@ type request struct {
 	// What the Check found, for its metrics and span (observe.go). entry is
 	// the map entry the call matched, "" for none. reason and refusedBy name
 	// a refusal, a decision's reason and refused_by; when reason is "" it is
-	// read from the refusal's body.
+	// read from the refusal's body. failed is a refusal because Pontive did
+	// not answer, which an MCP call gets as a 200 tool error.
 	entry, reason, refusedBy string
+	failed                   bool
 }
 
 func readRequest(req *authv3.CheckRequest) *request {

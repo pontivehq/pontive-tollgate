@@ -134,7 +134,7 @@ func verdictOf(r *request, resp *authv3.CheckResponse, err error) verdict {
 	}
 	d := resp.GetDeniedResponse()
 	v := verdict{outcome: observe.OutcomeRefused, reason: r.reason, refusedBy: r.refusedBy, status: int(d.GetStatus().GetCode())}
-	if v.status >= http.StatusInternalServerError {
+	if v.status >= http.StatusInternalServerError || r.failed {
 		v.outcome = observe.OutcomeError
 	}
 	if v.reason == "" {
@@ -206,8 +206,9 @@ func reasonOf(status int, body string) string {
 }
 
 // httpClient is the client every request to Pontive goes through, counted,
-// timed and traced: the issuers' keys, the API's scopes, the approval
-// gate's checks, and the decisions.
+// timed and traced: the issuers' keys, the API's scopes, the checks, the
+// decisions, and the late writes of calls let through while billing did
+// not answer, which count as decisions.
 func httpClient(base *http.Client, m *mapfile.Map, metrics *observe.Metrics, tracer trace.Tracer) *http.Client {
 	c := &http.Client{Timeout: defaultHTTPTimeout}
 	if base != nil {
@@ -224,7 +225,8 @@ func httpClient(base *http.Client, m *mapfile.Map, metrics *observe.Metrics, tra
 	c.Transport = observe.Transport(c.Transport, metrics, tracer, func(req *http.Request) string {
 		path := strings.TrimSuffix(req.URL.Path, "/")
 		switch {
-		case path == "/v1/decisions" || strings.HasPrefix(path, "/v1/decisions/"):
+		case path == "/v1/decisions" || strings.HasPrefix(path, "/v1/decisions/") ||
+			strings.HasPrefix(path, "/v1/entitlements/"):
 			return observe.CallDecision
 		case strings.HasPrefix(path, "/access/v1/"):
 			return observe.CallCheck

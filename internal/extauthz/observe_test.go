@@ -28,23 +28,16 @@ type observed struct {
 func newObserved(t *testing.T, unmapped string) *observed {
 	t.Helper()
 	is := newIssuer(t)
-	m, err := mapfile.Parse("tollgate.yaml", fmt.Appendf(nil, testMap, is.url, unmapped))
-	if err != nil {
-		t.Fatal(err)
-	}
+	return newObservedFor(t, is, fmt.Sprintf(testMap, is.url, unmapped))
+}
+
+func newObservedFor(t *testing.T, is *issuer, mapText string) *observed {
+	t.Helper()
 	o := &observed{metrics: observe.NewMetrics("test"), spans: tracetest.NewInMemoryExporter()}
-	logs := &syncBuffer{}
-	srv, err := New(m, Options{
-		SecretKey:      "pontive_sk_us_test",
-		ManagementURL:  "http://127.0.0.1:1",
-		Logger:         slog.New(slog.NewJSONHandler(logs, nil)),
+	o.fixture = newFixtureFor(t, is, mapText, &Options{
 		Metrics:        o.metrics,
 		TracerProvider: sdktrace.NewTracerProvider(sdktrace.WithSyncer(o.spans)),
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	o.fixture = &fixture{is: is, srv: srv, logs: logs}
 	return o
 }
 
@@ -109,7 +102,20 @@ func TestCheckMetrics(t *testing.T) {
 	headers := o.bearer(t, nil)
 	headers["mcp-name"] = "list_files"
 	denied(t, post(headers, toolCall(3, "read_file", `{}`)), http.StatusBadRequest)
-	denied(t, post(o.bearer(t, map[string]any{"scope": "invoices:pay"}), toolCall(4, "pay_invoice", `{}`)), http.StatusServiceUnavailable)
+	paid := o.bearer(t, map[string]any{"scope": "invoices:pay", "org_id": "org_acme"})
+	paid["mcp-session-id"] = "s1"
+	denied(t, post(paid, toolCall(4, "pay_invoice", `{}`)), http.StatusOK)
+	paid["idempotency-key"] = "k1"
+	allowed(t, o.check(t, checkRequest("POST", "/v1/invoices/inv_1/pay", paid, "")))
+	allowed(t, o.check(t, checkRequest("GET", "/v1/invoices/inv_1", o.bearer(t, nil), "")))
+	o.pontive.answers(func(body map[string]any) fakeAnswer {
+		return fakeAnswer{body: refusedDecision(body, "authorization", "not_permitted", map[string]any{"allowed": false, "reason": "not_permitted"}, nil)}
+	}, nil, nil)
+	denied(t, o.check(t, checkRequest("POST", "/v1/invoices/inv_2/pay", paid, "")), http.StatusForbidden)
+	o.pontive.answers(func(map[string]any) fakeAnswer {
+		return apiError(http.StatusServiceUnavailable, "internal_error", "authorization_unavailable", "identity did not answer")
+	}, nil, nil)
+	denied(t, post(paid, toolCall(5, "pay_invoice", `{"invoice_id":"INV-5"}`)), http.StatusOK)
 
 	for _, c := range []struct {
 		labels map[string]string
@@ -124,15 +130,29 @@ func TestCheckMetrics(t *testing.T) {
 		{map[string]string{"outcome": "refused", "reason": "insufficient_scope", "entry": "routes[0] POST /v1/invoices/{id}/pay"}, 1},
 		{map[string]string{"outcome": "refused", "reason": "insufficient_scope", "entry": "mcp.tools.pay_invoice"}, 1},
 		{map[string]string{"outcome": "refused", "reason": "header_mismatch", "entry": ""}, 1},
-		{map[string]string{"outcome": "error", "reason": "temporarily_unavailable", "entry": "mcp.tools.pay_invoice"}, 1},
-		{map[string]string{}, 10},
+		{map[string]string{"outcome": "refused", "reason": "invalid_request", "refused_by": "", "entry": "mcp.tools.pay_invoice"}, 1},
+		{map[string]string{"outcome": "allowed", "entry": "routes[0] POST /v1/invoices/{id}/pay"}, 1},
+		{map[string]string{"outcome": "allowed", "entry": "routes[2] GET /v1/invoices/{id}"}, 1},
+		{map[string]string{"outcome": "refused", "reason": "not_permitted", "refused_by": "authorization", "entry": "routes[0] POST /v1/invoices/{id}/pay"}, 1},
+		// Pontive failing is an error, though an MCP call gets it as a tool error.
+		{map[string]string{"outcome": "error", "reason": "authorization_unavailable", "entry": "mcp.tools.pay_invoice"}, 1},
+		{map[string]string{}, 14},
 	} {
 		if got := o.value(t, "tollgate_checks_total", c.labels); got != c.want {
 			t.Errorf("tollgate_checks_total%v = %v; want %v", c.labels, got, c.want)
 		}
 	}
-	if got := o.value(t, "tollgate_check_duration_seconds", map[string]string{"outcome": "refused"}); got != 5 {
+	if got := o.value(t, "tollgate_check_duration_seconds", map[string]string{"outcome": "refused"}); got != 7 {
 		t.Errorf("refused latencies %v", got)
+	}
+	// The decisions and the check, each counted under its call.
+	for call, want := range map[string]float64{"decision": 3, "check": 1} {
+		if got := o.value(t, "tollgate_pontive_requests_total", map[string]string{"call": call}); got != want {
+			t.Errorf("%s requests %v; want %v", call, got, want)
+		}
+	}
+	if got := o.value(t, "tollgate_pontive_requests_total", map[string]string{"call": "decision", "result": "5xx"}); got != 1 {
+		t.Errorf("failed decisions %v", got)
 	}
 	if got := o.value(t, "tollgate_checks_in_flight", nil); got != 0 {
 		t.Errorf("in flight %v", got)
@@ -243,7 +263,7 @@ func TestLogsHoldNoSecrets(t *testing.T) {
 			t.Errorf("allowed: %s", c.body)
 		}
 	}
-	denied(t, o.check(t, checkRequest("GET", "/v1/invoices/inv_7", auth, "")), http.StatusForbidden)
+	denied(t, o.check(t, checkRequest("GET", "/v1/reports/r_7", auth, "")), http.StatusForbidden)
 
 	logs := o.logs.String()
 	if n := strings.Count(logs, `"msg":"refused"`); n != 10 {
@@ -255,7 +275,7 @@ func TestLogsHoldNoSecrets(t *testing.T) {
 		}
 	}
 	// The path is logged, without its query.
-	if !strings.Contains(logs, `"path":"/v1/invoices/inv_7"`) {
+	if !strings.Contains(logs, `"path":"/v1/reports/r_7"`) {
 		t.Errorf("logs: %s", logs)
 	}
 }

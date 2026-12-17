@@ -1,16 +1,21 @@
 // Command standin is a stand-in Pontive for Tollgate's gateway tests: an
 // issuer with its discovery document, its key set and a way to mint
-// tokens, and a management API serving one registered API's scopes. It is
-// for tests only: it signs whatever it is asked to.
+// tokens; a management API serving one registered API's scopes; and the
+// decision route, AuthZEN's evaluation and billing's record-only consume
+// (decide.go), answering as the shared vectors do. It is for tests only:
+// it signs whatever it is asked to.
 //
 //	ISSUER=http://standin:8080 AUDIENCE=https://api.acme.test/mcp \
 //	SECRET_KEY=pontive_sk_us_e2e API_ID=api_e2e standin -listen :8080
 //
 // Besides Pontive's own paths it answers, for the tests:
 //
-//	POST /test/token   {"claims": {…}, "typ": "JWT", "kid": "k2", "foreign": true}: a token
-//	POST /test/jwks    {"down": true}: the key set answers 500 until set back
-//	GET  /test/calls   how many times each Pontive path was called
+//	POST /test/token      {"claims": {…}, "typ": "JWT", "kid": "k2", "foreign": true}: a token
+//	POST /test/jwks       {"down": true}: the key set answers 500 until set back
+//	GET  /test/calls      how many times each Pontive path was called
+//	POST /test/decisions  {"down": true}: billing does not answer until set back
+//	GET  /test/decisions  every decision, check and record-only consume asked
+//	POST /test/approve    {"id": "apr_…"}: the approver approves the request
 package main
 
 import (
@@ -55,6 +60,13 @@ type standin struct {
 
 	mu    sync.Mutex
 	calls map[string]int
+
+	// The decision route's state (decide.go).
+	billingDown atomic.Bool
+	dmu         sync.Mutex
+	asked       []asked
+	txns        map[string]*txn
+	approvals   map[string]*approvalRequest
 }
 
 func newStandin(getenv func(string) string) (*standin, error) {
@@ -64,6 +76,8 @@ func newStandin(getenv func(string) string) (*standin, error) {
 		secretKey: getenv("SECRET_KEY"),
 		apiID:     getenv("API_ID"),
 		calls:     map[string]int{},
+		txns:      map[string]*txn{},
+		approvals: map[string]*approvalRequest{},
 	}
 	if s.issuer == "" || s.audience == "" || s.secretKey == "" || s.apiID == "" {
 		return nil, errors.New("set ISSUER, AUDIENCE, SECRET_KEY and API_ID")
@@ -81,7 +95,7 @@ func newStandin(getenv func(string) string) (*standin, error) {
 // scopes are the registered API's scopes and the MCP tools each admits, as
 // the management API answers them.
 var scopes = []map[string]any{
-	{"key": "invoices:read", "tools": []map[string]any{{"name": "list_invoices"}}},
+	{"key": "invoices:read", "tools": []map[string]any{{"name": "list_invoices"}, {"name": "get_invoice"}}},
 	{"key": "invoices:pay", "tools": []map[string]any{{"name": "pay_invoice"}}},
 	{"key": "files:read", "tools": []map[string]any{{"name": "read_file"}, {"name": "list_files"}}},
 	{"key": "files:admin", "tools": []map[string]any{{"name": "read_file"}}},
@@ -123,17 +137,27 @@ func (s *standin) routes() http.Handler {
 			writeJSON(w, http.StatusOK, map[string]any{"id": s.apiID, "identifier": s.audience, "scopes": scopes})
 		}
 	})
-	// The decision route and AuthZEN: counted, and unavailable, since no
-	// call a gateway test makes should reach them.
-	unavailable := func(name string) http.HandlerFunc {
-		return func(w http.ResponseWriter, _ *http.Request) {
-			s.count(name)
-			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": map[string]string{"code": "authorization_unavailable"}})
+	// The decision route, AuthZEN and billing's consume, each counted.
+	mux.HandleFunc("POST /v1/decisions", s.keyed("decisions", s.decide))
+	mux.HandleFunc("POST /access/v1/evaluation", s.keyed("checks", s.evaluate))
+	mux.HandleFunc("POST /v1/entitlements/consume", s.keyed("consumes", s.consume))
+	mux.HandleFunc("POST /test/decisions", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Down bool `json:"down"`
 		}
-	}
-	mux.HandleFunc("/v1/decisions", unavailable("decisions"))
-	mux.HandleFunc("/v1/decisions/", unavailable("decisions"))
-	mux.HandleFunc("/access/v1/", unavailable("checks"))
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		s.billingDown.Store(body.Down)
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("GET /test/decisions", func(w http.ResponseWriter, _ *http.Request) {
+		s.dmu.Lock()
+		defer s.dmu.Unlock()
+		writeJSON(w, http.StatusOK, s.asked)
+	})
+	mux.HandleFunc("POST /test/approve", s.approve)
 
 	mux.HandleFunc("POST /test/token", s.mint)
 	mux.HandleFunc("POST /test/jwks", func(w http.ResponseWriter, r *http.Request) {

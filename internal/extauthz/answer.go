@@ -14,21 +14,39 @@ import (
 	rpcstatus "google.golang.org/genproto/googleapis/rpc/status"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/types/known/structpb"
+
+	"github.com/pontivehq/tollgate/internal/observe"
 )
 
 // The headers an allow sets on the upstream request (pontive-spec 58 D9,
-// §6.4). The rest of §6.4's set comes with the decisions.
+// §6.4), with headerDecision.
 const (
-	headerSub      = "x-pontive-sub"
-	headerClientID = "x-pontive-client-id"
+	headerSub           = "x-pontive-sub"
+	headerActor         = "x-pontive-actor"
+	headerAgentInstance = "x-pontive-agent-instance"
+	headerOrgID         = "x-pontive-org-id"
+	headerClientID      = "x-pontive-client-id"
+	headerTransactionID = "x-pontive-transaction-id"
 )
 
+// decided is what Pontive decided of a call it let through.
+type decided struct {
+	// outcome is x-pontive-decision: allowed, or replayed for a paid call
+	// whose transaction id answered an earlier decision.
+	outcome string
+	// transactionID is a paid call's; "" for a permission check or the
+	// approval gate.
+	transactionID string
+}
+
 // allow is an OK answer: the principal's headers set, every other
-// x-pontive-* header the client sent removed. A header Tollgate sets
-// overwrites the client's, so it is not also listed for removal: a gateway
-// that applies removals after it sets headers would take Tollgate's away.
-// The values set go into the dynamic metadata as well (D9).
-func allow(r *request, p *resourceserver.Principal) *authv3.CheckResponse {
+// x-pontive-* header the client sent removed. x-pontive-decision is
+// verified for a call let through on its token and scopes alone, else
+// what Pontive decided, d. A header Tollgate sets overwrites the client's,
+// so it is not also listed for removal: a gateway that applies removals
+// after it sets headers would take Tollgate's away. The values set go into
+// the dynamic metadata as well (D9).
+func allow(r *request, p *resourceserver.Principal, d *decided) *authv3.CheckResponse {
 	var set []*corev3.HeaderValueOption
 	var names []string
 	add := func(name, value string) {
@@ -40,7 +58,17 @@ func allow(r *request, p *resourceserver.Principal) *authv3.CheckResponse {
 	}
 	if p != nil {
 		add(headerSub, p.Sub)
+		actor, instance := agentOf(p)
+		add(headerActor, actor)
+		add(headerAgentInstance, instance)
+		add(headerOrgID, p.OrgID)
 		add(headerClientID, p.ClientID)
+		decision := observe.OutcomeVerified
+		if d != nil {
+			add(headerTransactionID, d.transactionID)
+			decision = d.outcome
+		}
+		add(headerDecision, decision)
 	}
 	var remove []string
 	for _, name := range r.clientPontiveHeaders() {
@@ -57,6 +85,19 @@ func allow(r *request, p *resourceserver.Principal) *authv3.CheckResponse {
 		}},
 		DynamicMetadata: dynamicMetadata(set),
 	}
+}
+
+// agentOf is the agent behind a call and its running copy: a delegated
+// token's actor, or a token whose subject is itself an agent; "" for a
+// call no agent makes.
+func agentOf(p *resourceserver.Principal) (actor, instance string) {
+	switch {
+	case p.Actor != nil && p.Actor.Kind == resourceserver.KindAgent:
+		return p.Actor.Sub, p.Actor.AgentInstance
+	case p.Kind == resourceserver.KindAgent:
+		return p.Sub, p.AgentInstance
+	}
+	return "", ""
 }
 
 // dynamicMetadata holds the x-pontive-* values an allow sets, for the

@@ -71,7 +71,7 @@ jobs:
       - name: The example maps check
         run: |
           for m in internal/mapfile/testdata/tollgate.yaml deploy/compose/tollgate.yaml deploy/kubernetes/tollgate.yaml \
-            test/envoy/verify.yaml test/envoy/deny.yaml; do
+            test/envoy/verify.yaml test/envoy/deny.yaml test/istio/tollgate.yaml; do
             go run ./cmd/tollgate -check -map "$m"
           done
 

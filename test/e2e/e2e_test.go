@@ -6,8 +6,10 @@
 // received, so a test sees what the upstream saw. Tokens come from the
 // stand-in issuer, which also serves the API's scopes (test/standin).
 //
-// These are the cases of pontive-spec 58 §10 that need no decision from
-// Pontive. Run with -tags e2e and:
+// These are the cases of pontive-spec 58 §10 a stand-in can prove: the
+// decisions come from the stand-in's decision route and AuthZEN, which
+// answer as each resource id asks (decisions_test.go). Run with -tags e2e
+// and:
 //
 //	E2E_GATEWAY           the gateway, such as http://localhost:8080
 //	E2E_STANDIN           the stand-in, such as http://localhost:18080
@@ -423,10 +425,12 @@ func TestHeaderStripping(t *testing.T) {
 		if got := a.seen.Get("X-Pontive-Client-Id"); got != "app_123" {
 			t.Errorf("the upstream saw X-Pontive-Client-Id %q", got)
 		}
-		for _, name := range []string{"X-Pontive-Actor", "X-Pontive-Decision"} {
-			if got := a.seen.Values(name); len(got) > 0 {
-				t.Errorf("the upstream saw the client's %s %q", name, got)
-			}
+		if got := a.seen.Values("X-Pontive-Actor"); len(got) > 0 {
+			t.Errorf("the upstream saw the client's X-Pontive-Actor %q", got)
+		}
+		// A call let through on its token and scopes alone is verified.
+		if got := a.seen.Values("X-Pontive-Decision"); len(got) != 1 || got[0] != "verified" {
+			t.Errorf("the upstream saw X-Pontive-Decision %q", got)
 		}
 		if a.seen.Get("Authorization") != "Bearer "+tok {
 			t.Error("the token was not forwarded")
@@ -508,12 +512,6 @@ func TestKeysUnreachable(t *testing.T) {
 	if a.jsonBody(t)["error"] != "temporarily_unavailable" {
 		t.Errorf("body %s", a.body)
 	}
-}
-
-// §10 case 6: not_permitted on an HTTP route and on a tool.
-func TestNotPermitted(t *testing.T) {
-	running(t, "")
-	t.Skip("needs the stand-in decision route, with WP3's decisions")
 }
 
 // §10 case 14, second half: Tollgate stopped, the gateway fails closed.
