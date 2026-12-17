@@ -30,7 +30,7 @@ import (
 // a map entry, each value a CEL literal, and the call a route or a tool
 // call the gateway sends.
 const (
-	decisionVectorsSHA256   = "3a920ae7f7ed75aba84dfbfd6e1d7c2de97f2296f9a920e7a33eba82a2457e7a"
+	decisionVectorsSHA256   = "78d048922891924d50c4e94a5ff0bd6a0c118b8bcc87c6d231195367a2700598"
 	callDigestVectorsSHA256 = "98fa17b0a7bd3113fc8b3c5f3d4167e7af831c3fff18e803b26419fd906dbf39"
 )
 

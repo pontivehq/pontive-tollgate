@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	pontivedecisions "github.com/pontivehq/pontive-go/decisions"
 )
 
 // The cases of pontive-spec 58 §10 that need a decision: the stand-in
@@ -269,12 +271,42 @@ func TestTransactionIDs(t *testing.T) {
 	if got := a.seen.Get("X-Pontive-Transaction-Id"); got != "arg-"+run {
 		t.Errorf("X-Pontive-Transaction-Id %q", got)
 	}
-	// Without the argument, the session's id and the request's.
-	a = send(t, http.MethodPost, "/mcp", with(mcp(h), "Mcp-Session-Id", "s-"+run), payInvoice(25, "inv_session_"+run, ""))
+	// Without the argument, the session's id hashed and the request's id.
+	session := "s-" + run
+	a = send(t, http.MethodPost, "/mcp", with(mcp(h), "Mcp-Session-Id", session), payInvoice(25, "inv_session_"+run, ""))
 	a.passed(t)
-	if got := a.seen.Get("X-Pontive-Transaction-Id"); got != "s-"+run+":25" {
-		t.Errorf("X-Pontive-Transaction-Id %q", got)
+	if got, want := a.seen.Get("X-Pontive-Transaction-Id"), sessionTransactionID(t, session, 25); got != want {
+		t.Errorf("X-Pontive-Transaction-Id %q; want %q", got, want)
 	}
+
+	// A session id longer than the 128 characters a transaction id holds,
+	// as agentgateway's 228 are, is charged with its hash all the same.
+	session = (strings.Repeat("agw-"+run+"-", 228))[:228]
+	a = send(t, http.MethodPost, "/mcp", with(mcp(h), "Mcp-Session-Id", session), payInvoice(26, "inv_longsession_"+run, ""))
+	a.passed(t)
+	want := sessionTransactionID(t, session, 26)
+	if got := a.seen.Get("X-Pontive-Transaction-Id"); got != want || len(got) > 128 {
+		t.Errorf("X-Pontive-Transaction-Id %q; want %q", got, want)
+	}
+	charged := false
+	for _, d := range decisions(t) {
+		charged = charged || d.Route == "decision" && d.TransactionID == want && d.Status == http.StatusOK
+	}
+	if !charged {
+		t.Errorf("the stand-in decided no call with the transaction id %q", want)
+	}
+}
+
+// sessionTransactionID is the transaction id of a paid tool call with
+// neither the map's nor an idempotency_key argument, as every Pontive SDK
+// makes it from the MCP session id and the JSON-RPC request id.
+func sessionTransactionID(t *testing.T, session string, id int) string {
+	t.Helper()
+	txn, err := pontivedecisions.SessionTransactionID(session, json.RawMessage(strconv.Itoa(id)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return txn
 }
 
 // §10 case 10a: a transaction id replayed for another call, then past its

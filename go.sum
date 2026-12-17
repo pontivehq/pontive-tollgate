@@ -39,8 +39,8 @@ github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 h1:C3w9PqII01/Oq
 github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822/go.mod h1:+n7T8mK8HuQTcFwEeznm/DIxMOiR9yIdICNftLE1DvQ=
 github.com/planetscale/vtprotobuf v0.6.1-0.20240319094008-0393e58bdf10 h1:GFCKgmp0tecUJ0sJuv4pzYCqS9+RGSn52M3FUwPs+uo=
 github.com/planetscale/vtprotobuf v0.6.1-0.20240319094008-0393e58bdf10/go.mod h1:t/avpk3KcrXxUnYOhZhMXJlSEyie6gQbtLq5NM3loB8=
-github.com/pontivehq/pontive-go v0.23.6 h1:IQIzQZs8kwEhJBZvw3SF4V2/auA5Zs/CzTC0spSawAw=
-github.com/pontivehq/pontive-go v0.23.6/go.mod h1:R3vEHynOXrNQ1Ad7bBq6AXyPB07v+iovIXKGZiWQVj8=
+github.com/pontivehq/pontive-go v0.23.7 h1:Cd3Wwo+QUvhmcznXPv/9zLrA6gT+Sl5GdDIBGlsEqaE=
+github.com/pontivehq/pontive-go v0.23.7/go.mod h1:R3vEHynOXrNQ1Ad7bBq6AXyPB07v+iovIXKGZiWQVj8=
 github.com/prometheus/client_golang v1.25.0 h1:cDtW1TcFsMi1RJc8khwCKB4VhzwV04aKqbYtNOXuiK0=
 github.com/prometheus/client_golang v1.25.0/go.mod h1:j2X/4/kaQHLPnmyEU8zjmkndo1T317VpCIQEml8LTKk=
 github.com/prometheus/client_model v0.6.3 h1:O0jaTVAYNxTHYInEPFJt5I3+sN8zqBtVMPTB1qyxiEo=

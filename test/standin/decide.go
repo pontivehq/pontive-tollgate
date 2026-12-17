@@ -25,8 +25,10 @@ import (
 //	…busy…        429 consume_busy, Retry-After 0, the first time for its
 //	              transaction id; then as any other
 //
-// Any other call is allowed, under billing's replay rules (58 §12 finding
-// 1): a transaction id first decided for another call_digest is
+// A transaction id that is not 1 to 128 printable ASCII characters is
+// refused 400 invalid_request, as the decision route refuses it, so a
+// session's id hashed into one is seen to fit (56 §6.2). Any other call is
+// allowed, under billing's replay rules (58 §12 finding 1): a transaction id first decided for another call_digest is
 // idempotency_key_reused, and one replayed past its third replay is
 // idempotency_key_exhausted. While POST /test/decisions has set billing
 // down, a decision allowed by authorization is answered 503
@@ -69,6 +71,22 @@ type approvalRequest struct {
 
 // maxReplays is how many replays billing answers per transaction id.
 const maxReplays = 3
+
+// maxTransactionID is the longest transaction id the decision route takes.
+const maxTransactionID = 128
+
+// printable is whether s is 1 to n printable ASCII characters.
+func printable(s string, n int) bool {
+	if s == "" || len(s) > n {
+		return false
+	}
+	for i := range len(s) {
+		if s[i] < 0x20 || s[i] > 0x7e {
+			return false
+		}
+	}
+	return true
+}
 
 // keyed answers a Pontive route for the stand-in's secret key only,
 // counting each call as name.
@@ -216,6 +234,11 @@ func (s *standin) decide(w http.ResponseWriter, r *http.Request) {
 	if body.Mode != "consume" || body.Feature == "" || body.TransactionID == "" || !strings.HasPrefix(body.CallDigest, "sha256:") {
 		s.record(w, a, http.StatusBadRequest, apiError("validation_error", "invalid_request",
 			"a consume decision names its feature, its transaction_id and its call_digest"), nil)
+		return
+	}
+	if !printable(body.TransactionID, maxTransactionID) {
+		s.record(w, a, http.StatusBadRequest, apiError("validation_error", "invalid_request",
+			"transaction_id is 1 to 128 printable ASCII characters"), nil)
 		return
 	}
 	id := ""

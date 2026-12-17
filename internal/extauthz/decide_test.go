@@ -173,16 +173,27 @@ func TestDecisionOnATool(t *testing.T) {
 		return f.check(t, checkRequest("POST", "/mcp", headers, toolCall(id, "pay_invoice", args)))
 	}
 
+	// With neither the map's nor an idempotency_key argument: the first 32
+	// hex characters of the SHA-256 of the session id, and the request id.
 	args := `{"invoice_id":"INV-0042"}`
 	ok := allowed(t, post(17, args))
-	if got := headerValue(ok.GetHeaders(), "x-pontive-transaction-id"); got != "s81Hq2:17" {
+	if got := headerValue(ok.GetHeaders(), "x-pontive-transaction-id"); got != "923eea59b0961ff10b5218f5cebc54a2:17" {
 		t.Errorf("x-pontive-transaction-id = %q", got)
 	}
 	got := f.pontive.recorded("/v1/decisions")
 	sameJSON(t, got[0], `{"token":"`+token+`","audience":"`+resource+`","permission":"invoice_pay",
 		"resource":{"type":"invoice","id":"INV-0042"},"mode":"consume","feature":"ai_credits","quantity":"12",
-		"transaction_id":"s81Hq2:17","call_digest":"`+digestOf(t, decisions.Call{Name: "pay_invoice", Arguments: json.RawMessage(args)})+`",
+		"transaction_id":"923eea59b0961ff10b5218f5cebc54a2:17","call_digest":"`+digestOf(t, decisions.Call{Name: "pay_invoice", Arguments: json.RawMessage(args)})+`",
 		"approval":{"summary":"Call pay_invoice","details_digest":"`+argumentsDigest(t, args)+`"}}`)
+
+	// A session id of any length, agentgateway's 228 characters say, is
+	// hashed to the same 32 characters: within the 128 a transaction id holds.
+	headers["mcp-session-id"] = strings.Repeat("aB3-_", 45) + "xyz"
+	ok = allowed(t, post(16, args))
+	if got := headerValue(ok.GetHeaders(), "x-pontive-transaction-id"); got != "2ad257654a59022685446fcf18fdd214:16" {
+		t.Errorf("x-pontive-transaction-id = %q", got)
+	}
+	headers["mcp-session-id"] = "s81Hq2"
 
 	// The idempotency_key argument is the transaction id, before the
 	// session's.
