@@ -6,7 +6,7 @@ require (
 	cel.dev/cel-go v0.33.5
 	github.com/envoyproxy/go-control-plane/envoy v1.40.1-0.20261014170222-9c4befd3c419
 	github.com/go-jose/go-jose/v4 v4.1.9
-	github.com/pontivehq/pontive-go v0.23.4-0.20261217053516-13df6c3794dd
+	github.com/pontivehq/pontive-go v0.23.4
 	go.yaml.in/yaml/v3 v3.0.6
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20260921155816-b14227669459
 	google.golang.org/grpc v1.86.0
