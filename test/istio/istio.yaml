@@ -1,0 +1,18 @@
+# Istio for the gateway tests: the ambient profile, which serves sidecars
+# too, and Tollgate as the mesh's ext_authz provider, as the guides set it
+# (pontive-spec 58 section 6.3).
+apiVersion: install.istio.io/v1alpha1
+kind: IstioOperator
+spec:
+  profile: ambient
+  meshConfig:
+    extensionProviders:
+      - name: pontive
+        envoyExtAuthzGrpc:
+          service: tollgate.pontive.svc.cluster.local
+          port: 9001
+          timeout: 3s                    # Istio's default is 600 s
+          failOpen: false
+          includeRequestBodyInCheck:
+            maxRequestBytes: 1048576
+            allowPartialMessage: false

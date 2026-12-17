@@ -1,0 +1,68 @@
+name: istio
+
+# Tollgate behind Istio on kind (pontive-spec 58 WP8, section 10): Istio's
+# CUSTOM action with Tollgate as the mesh's ext_authz provider, through a
+# sidecar and through an ambient waypoint, with Tollgate built from the
+# commit and a stand-in Pontive. Weekly, on each release, and by hand; not
+# a required check.
+#
+# The org allows GitHub-owned actions only: kind, istioctl and the Gateway
+# API's CRDs are downloaded at pinned versions in `run:` steps and checked
+# against their sha256.
+
+on:
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  # https://github.com/kubernetes-sigs/kind/releases/tag/v0.33.0, its default node image
+  KIND_VERSION: v0.33.0
+  KIND_SHA256: aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d
+  KIND_NODE_IMAGE: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+  # https://github.com/istio/istio/releases/tag/1.32.1
+  ISTIO_VERSION: 1.32.1
+  ISTIOCTL_SHA256: a658dc3b11cfcf765f4c7511a4be6783330825d19c16c2d518cdba6d7d9575ad
+  # https://github.com/kubernetes-sigs/gateway-api/releases/tag/v1.7.0, the version Istio 1.32 builds on
+  GATEWAY_API_VERSION: v1.7.0
+  GATEWAY_API_SHA256: 4e2602c4cbe1afbc394d86f4ac6522e1a5263b01133bba1e40a6d1a549e753a1
+
+jobs:
+  istio:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: kind, istioctl and the Gateway API's CRDs, checked against their sha256
+        run: |
+          bin="$RUNNER_TEMP/bin"
+          mkdir -p "$bin"
+          curl -fsSL --retry 3 -o "$bin/kind" \
+            "https://github.com/kubernetes-sigs/kind/releases/download/$KIND_VERSION/kind-linux-amd64"
+          echo "$KIND_SHA256  $bin/kind" | sha256sum --check --strict -
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/istioctl.tar.gz" \
+            "https://github.com/istio/istio/releases/download/$ISTIO_VERSION/istioctl-$ISTIO_VERSION-linux-amd64.tar.gz"
+          echo "$ISTIOCTL_SHA256  $RUNNER_TEMP/istioctl.tar.gz" | sha256sum --check --strict -
+          tar -xzf "$RUNNER_TEMP/istioctl.tar.gz" -C "$bin" istioctl
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/gateway-api.yaml" \
+            "https://github.com/kubernetes-sigs/gateway-api/releases/download/$GATEWAY_API_VERSION/standard-install.yaml"
+          echo "$GATEWAY_API_SHA256  $RUNNER_TEMP/gateway-api.yaml" | sha256sum --check --strict -
+          chmod +x "$bin/kind" "$bin/istioctl"
+          echo "$bin" >> "$GITHUB_PATH"
+          echo "GATEWAY_API_CRDS=$RUNNER_TEMP/gateway-api.yaml" >> "$GITHUB_ENV"
+
+      - name: Versions
+        run: |
+          kind version
+          istioctl version --remote=false
+          kubectl version --client
+
+      - name: Through a sidecar and through an ambient waypoint
+        run: test/istio/run.sh

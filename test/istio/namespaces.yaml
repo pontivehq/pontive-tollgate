@@ -1,0 +1,27 @@
+# pontive holds Tollgate and the stand-in Pontive, outside the mesh.
+# sidecar's workloads get a sidecar; ambient's are in the ambient mesh,
+# behind the waypoint. e2e is outside the mesh: the sidecar tests' client.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: pontive
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: sidecar
+  labels:
+    istio-injection: enabled
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ambient
+  labels:
+    istio.io/dataplane-mode: ambient
+    istio.io/use-waypoint: waypoint
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: e2e

@@ -41,6 +41,50 @@ const (
 
 var client = &http.Client{Timeout: 20 * time.Second}
 
+// TestMain waits until the gateway asks Tollgate: a mapped route refused
+// 401 for want of a token. A mesh applies its policy a moment after the
+// workloads are ready.
+func TestMain(m *testing.M) {
+	gateway := strings.TrimSuffix(os.Getenv("E2E_GATEWAY"), "/")
+	if gateway != "" && os.Getenv("E2E_TOLLGATE_STOPPED") != "1" {
+		if err := await(gateway+"/v1/invoices", http.StatusUnauthorized, 2*time.Minute); err != nil {
+			fmt.Fprintln(os.Stderr, "the gateway does not ask Tollgate:", err)
+			os.Exit(1)
+		}
+	}
+	os.Exit(m.Run())
+}
+
+// await GETs url, with no token, until it answers status.
+func await(url string, status int, within time.Duration) error {
+	deadline := time.Now().Add(within)
+	last := ""
+	for {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			cancel()
+			return err
+		}
+		res, err := client.Do(req)
+		if err == nil {
+			_ = res.Body.Close()
+			if res.StatusCode == status {
+				cancel()
+				return nil
+			}
+			last = res.Status
+		} else {
+			last = err.Error()
+		}
+		cancel()
+		if time.Now().After(deadline) {
+			return fmt.Errorf("%s answered %s, not %d, for %s", url, last, status, within)
+		}
+		time.Sleep(time.Second)
+	}
+}
+
 func env(t *testing.T, name string) string {
 	t.Helper()
 	v := strings.TrimSuffix(os.Getenv(name), "/")
@@ -476,6 +520,10 @@ func TestNotPermitted(t *testing.T) {
 func TestTollgateStopped(t *testing.T) {
 	if os.Getenv("E2E_TOLLGATE_STOPPED") != "1" {
 		t.Skip("set E2E_TOLLGATE_STOPPED=1 once Tollgate is stopped")
+	}
+	// A mesh drops the stopped Tollgate from its endpoints a moment after.
+	if err := await(env(t, "E2E_GATEWAY")+"/v1/invoices", http.StatusForbidden, time.Minute); err != nil {
+		t.Fatal(err)
 	}
 	headers := bearer(t, tokenOptions{})
 	send(t, http.MethodGet, "/v1/invoices", headers, "").refused(t, http.StatusForbidden)

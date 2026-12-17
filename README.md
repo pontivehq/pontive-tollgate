@@ -184,7 +184,7 @@ Tollgate's gRPC port is for the gateway alone: every Check it answers can spend 
 - **Kubernetes:** [`deploy/kubernetes`](deploy/kubernetes) is a Kustomization: two replicas spread across nodes with a PodDisruptionBudget, probes on `/readyz` and `/healthz`, a read-only non-root container, the map as a ConfigMap, a Service, and a NetworkPolicy that lets in only your gateway and your Prometheus, and lets out only DNS and HTTPS. Edit `tollgate.yaml` and the NetworkPolicy's selectors, create the Secret holding `PONTIVE_SECRET_KEY` yourself, then `kubectl apply -k deploy/kubernetes`.
 - **Docker Compose:** [`deploy/compose`](deploy/compose) runs Envoy, with the filter above, in front of a sample upstream that echoes what it receives. Edit `tollgate.yaml`, set `PONTIVE_SECRET_KEY`, and `docker compose -f deploy/compose/compose.yaml up`; Envoy listens on `localhost:8080`.
 
-CI runs that Compose file on every push, with Tollgate built from the commit and a stand-in Pontive, through the cases of the conformance plan that need no decision ([`test/envoy`](test/envoy)).
+CI runs that Compose file on every push, with Tollgate built from the commit and a stand-in Pontive, through the cases of the conformance plan that need no decision ([`test/envoy`](test/envoy)). The `istio` workflow runs them through Istio on kind as well, weekly, on each release and by hand: Istio's `CUSTOM` action with Tollgate as the mesh's extension provider, through a sidecar and through an ambient waypoint ([`test/istio`](test/istio)).
 
 ## Operating it
 

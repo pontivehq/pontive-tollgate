@@ -1,0 +1,69 @@
+# deploy/kubernetes as the Istio tests run it on kind: Tollgate built from
+# the checkout, one replica so its metrics are the whole count, the test
+# map and the stand-in Pontive, and the NetworkPolicy opened to the mesh's
+# namespaces instead of an Envoy's.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - namespaces.yaml
+  - ../../deploy/kubernetes
+  - standin.yaml
+  - workloads.yaml
+images:
+  - name: ghcr.io/pontivehq/tollgate
+    newName: tollgate
+    newTag: e2e
+configMapGenerator:
+  - name: tollgate
+    namespace: pontive
+    behavior: replace
+    files:
+      - tollgate.yaml
+patches:
+  - target:
+      kind: Deployment
+      name: tollgate
+    patch: |-
+      - op: replace
+        path: /spec/replicas
+        value: 1
+      - op: replace
+        path: /spec/template/spec/containers/0/imagePullPolicy
+        value: Never
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: PONTIVE_MANAGEMENT_URL
+          value: http://standin.pontive.svc.cluster.local:8080
+  - target:
+      kind: NetworkPolicy
+      name: tollgate
+    patch: |-
+      - op: replace
+        path: /spec/ingress/0/from
+        value:
+          - namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: sidecar
+          - namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: ambient
+      - op: replace
+        path: /spec/ingress/1/from
+        value:
+          - namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: e2e
+          - namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: ambient
+      - op: add
+        path: /spec/egress/-
+        value:
+          to:
+            - podSelector:
+                matchLabels:
+                  app.kubernetes.io/name: standin
+          ports:
+            - port: 8080
+              protocol: TCP

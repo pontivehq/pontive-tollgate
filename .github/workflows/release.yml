@@ -6,7 +6,7 @@ name: release
 # bumps only (release-please-config.json).
 #
 # A release created by this run, and only that, publishes its image: the
-# image workflow is called with the new tag. It is called from here rather
+# image workflow is called with the new tag. The Istio tests run on it too. It is called from here rather
 # than run on the release event, because a release created with the
 # workflow's own token raises no event, and this way the image follows
 # whichever token created the release.
@@ -75,3 +75,8 @@ jobs:
     uses: ./.github/workflows/image.yml
     with:
       tag: ${{ needs.release-please.outputs.tag }}
+
+  istio:
+    needs: release-please
+    if: needs.release-please.outputs.tag != ''
+    uses: ./.github/workflows/istio.yml

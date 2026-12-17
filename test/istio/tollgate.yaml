@@ -1,0 +1,26 @@
+# The Istio tests' map: the stand-in issuer in the cluster, and the
+# API's scopes read from the stand-in management API.
+version: 1
+resource: https://api.acme.test/mcp
+issuers: [http://standin.pontive.svc.cluster.local:8080]
+api_id: api_e2e
+unmapped: verify
+
+mcp:
+  path: /mcp
+  tools:
+    pay_invoice:
+      permission: invoice_pay
+      resource: { type: invoice, id: mcp.tool.arguments.invoice_id }
+      feature: ai_credits
+      quantity: "12"
+    list_files: {}
+
+routes:
+  - match: { method: POST, path: "/v1/invoices/{id}/pay" }
+    scopes: [invoices:pay]
+    permission: invoice_pay
+    resource: { type: invoice, id: route.id }
+    feature: ai_credits
+  - match: { method: GET, path: /v1/invoices }
+    scopes: [invoices:read]
