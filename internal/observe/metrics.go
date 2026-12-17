@@ -6,6 +6,7 @@ package observe
 
 import (
 	"runtime"
+	"sync/atomic"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -52,10 +53,11 @@ type Metrics struct {
 	scopes         *prometheus.CounterVec
 	scopesAt       prometheus.Gauge
 
-	// LateWritesPending is the number of late writes held in memory, waiting
-	// for Pontive (pontive-spec 58 D12). The late-write queue moves it.
-	LateWritesPending prometheus.Gauge
+	lateWrites atomic.Pointer[func() float64]
 }
+
+// WatchLateWrites reads the late writes held in memory from pending.
+func (m *Metrics) WatchLateWrites(pending func() float64) { m.lateWrites.Store(&pending) }
 
 // latencyBuckets cover a Check answered from memory, in a millisecond, to
 // one that waits out the gateway's 3-second timeout.
@@ -95,11 +97,16 @@ func NewMetrics(version string) *Metrics {
 			Name: "tollgate_scopes_last_refresh_timestamp_seconds",
 			Help: "When the API's scopes were last read from Pontive, in Unix seconds; 0 before the first read.",
 		}),
-		LateWritesPending: prometheus.NewGauge(prometheus.GaugeOpts{
-			Name: "tollgate_late_writes_pending",
-			Help: "Late writes held in memory until Pontive answers.",
-		}),
 	}
+	late := prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "tollgate_late_writes_pending",
+		Help: "Late writes held in memory until Pontive answers.",
+	}, func() float64 {
+		if f := m.lateWrites.Load(); f != nil {
+			return (*f)()
+		}
+		return 0
+	})
 	info := prometheus.NewGauge(prometheus.GaugeOpts{
 		Name:        "tollgate_build_info",
 		Help:        "Tollgate's version and the Go release it was built with; always 1.",
@@ -107,7 +114,7 @@ func NewMetrics(version string) *Metrics {
 	})
 	info.Set(1)
 	m.registry.MustRegister(
-		m.checks, m.checkSeconds, m.inFlight, m.pontive, m.pontiveSeconds, m.scopes, m.scopesAt, m.LateWritesPending, info,
+		m.checks, m.checkSeconds, m.inFlight, m.pontive, m.pontiveSeconds, m.scopes, m.scopesAt, late, info,
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 	)

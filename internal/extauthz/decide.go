@@ -16,10 +16,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
-	"net/url"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -46,16 +44,10 @@ type decider struct {
 
 func newDecider(credential pontive.Credential, managementURL string, client *http.Client, logger *slog.Logger, metrics *observe.Metrics) (*decider, error) {
 	late := newLateWrites(metrics, logger)
-	base := client.Transport
-	if base == nil {
-		base = http.DefaultTransport
-	}
-	decide := *client
-	decide.Transport = late.transport(base)
 	api, err := management.New(management.Config{
 		Credential:    credential,
 		ManagementURL: managementURL,
-		HTTPClient:    &decide,
+		HTTPClient:    client,
 		Logger:        logger,
 		// A decision is retried only while consume_busy, by the decisions
 		// client; a late write by its queue.
@@ -68,12 +60,11 @@ func newDecider(credential pontive.Credential, managementURL string, client *htt
 	if err != nil {
 		return nil, err
 	}
-	check := *client
-	check.Transport = checkReader{next: base}
-	az, err := authz.New(authz.Config{ManagementURL: managementURL, Credential: credential, HTTPClient: &check, Logger: logger})
+	az, err := authz.New(authz.Config{ManagementURL: managementURL, Credential: credential, HTTPClient: client, Logger: logger})
 	if err != nil {
 		return nil, err
 	}
+	late.watch(d)
 	return &decider{decisions: d, authz: az, late: late}, nil
 }
 
@@ -100,17 +91,7 @@ type call struct {
 // its query (decisions.RouteCall).
 func routeCall(r *request, route *mapfile.Route, params map[string]string) (decisions.Call, error) {
 	_, rawQuery, _ := strings.Cut(r.target, "?")
-	// The pattern always names the method, so a template holding a space
-	// keeps it: RouteCall drops what comes before the first one.
-	req := &http.Request{
-		Method:  r.method,
-		URL:     &url.URL{RawQuery: rawQuery},
-		Pattern: strings.ToUpper(r.method) + " " + route.Path.String(),
-	}
-	for name, value := range params {
-		req.SetPathValue(name, value)
-	}
-	return decisions.RouteCall(req)
+	return decisions.RouteCallFor(r.method, route.Path.String(), params, rawQuery)
 }
 
 // varsOf is what an entry's expressions read of a request.
@@ -171,7 +152,6 @@ func (s *Server) decide(ctx context.Context, r *request, p *resourceserver.Princ
 		// Billing did not answer, and the feature's on_unavailable, as last
 		// seen for the payer, is allow: the usage is written once it
 		// answers (D12).
-		s.d.late.add()
 		s.logger.Warn("billing did not answer; the call is let through by its feature's on_unavailable, and its usage written later",
 			"method", r.method, "path", r.path, "entry", e.Name, "transaction_id", txn)
 	}
@@ -188,29 +168,23 @@ func (s *Server) decide(ctx context.Context, r *request, p *resourceserver.Princ
 func (s *Server) checkPermission(ctx context.Context, p *resourceserver.Principal, c *call, in inputs) error {
 	ctx, cancel := answerInTime(ctx)
 	defer cancel()
-	ans := &checkAnswer{}
-	ctx = context.WithValue(ctx, checkAnswerKey{}, ans)
 	res := authz.Resource{Type: in.resource.Type, ID: in.resource.ID}
 	ac := checkApproval(c, in)
-	ok, err := s.d.authz.Check(ctx, p, c.entry.Permission, res, authz.CheckOptions{Approval: &ac})
-	var ae *approval.RequiredError
+	ev, err := s.d.authz.Evaluate(ctx, p, c.entry.Permission, res, authz.CheckOptions{Approval: &ac})
+	var unavailable *authz.UnavailableError
 	switch {
-	case errors.As(err, &ae) && ae.Reason == approval.ReasonUnavailable:
-		// The check did not answer, which authz.Check, built for the
-		// approval gate, says as approval_unavailable: the permission is
-		// not decided, so the call is refused authorization unavailable.
-		// Its cause only: the error wrapped would read as the approval's.
-		return &decisions.UnavailableError{Half: decisions.HalfAuthorization, Err: errors.New(ae.Message)}
+	case errors.As(err, &unavailable):
+		return &decisions.UnavailableError{Half: decisions.HalfAuthorization, Err: unavailable}
 	case err != nil:
 		return err
-	case ok:
+	case ev.Allowed:
 		return nil
 	}
-	reason := ans.reason
+	reason := ev.Reason
 	if reason == "" {
 		reason = management.ReasonNotPermitted
 	}
-	return &decisions.AuthorizationRefusedError{Reason: reason, RefusedSide: ans.refusedSide, Permission: c.entry.Permission, Resource: in.resource}
+	return &decisions.AuthorizationRefusedError{Reason: reason, RefusedSide: ev.RefusedSide, Permission: c.entry.Permission, Resource: in.resource}
 }
 
 // inputs are what an entry's expressions compute for a call.
@@ -382,7 +356,7 @@ type evalError struct {
 
 func (e *evalError) Error() string { return e.field + ": " + e.err.Error() }
 
-func (e *evalError) Unwrap() error { return e.err }
+func (e *evalError) Unwrap() []error { return []error{e.err, decisions.ErrInvalidRequest} }
 
 // refusal is a decision's or a check's error as Tollgate answers it: the
 // error pontive-go's ErrorResponse and ToolResultText read, and the reason
@@ -507,16 +481,9 @@ func (s *Server) refuseCall(r *request, p *resourceserver.Principal, c *call, er
 // route.
 func (s *Server) answerRefusal(r *request, p *resourceserver.Principal, entry, tool string, id json.RawMessage, ref refusal) *authv3.CheckResponse {
 	r.reason, r.refusedBy, r.failed = label(ref.reason, "other"), ref.refusedBy, ref.failed
-	resp := decisions.ErrorResponse(ref.err)
-	if ref.invalid {
-		resp = jsonResponse(http.StatusBadRequest, map[string]any{"error": map[string]any{"code": "invalid_request", "message": ref.err.Error()}})
-	}
+	resp := decisions.GatewayErrorResponse(ref.err)
 	if tool != "" && !ref.http && hasID(id) {
-		text := decisions.ToolResultText(tool, ref.err)
-		if ref.invalid {
-			text = fmt.Sprintf("The tool %q was not run: it could not be decided: %v.", tool, ref.err)
-		}
-		resp = resourceserver.ToolErrorResponse(id, text)
+		resp = resourceserver.ToolErrorResponse(id, decisions.GatewayToolResultText(tool, ref.err))
 	}
 	why := ref.why
 	if why == "" {
@@ -530,48 +497,4 @@ func (s *Server) answerRefusal(r *request, p *resourceserver.Principal, entry, t
 func hasID(id json.RawMessage) bool {
 	id = bytes.TrimSpace(id)
 	return len(id) > 0 && !bytes.Equal(id, []byte("null"))
-}
-
-// checkAnswerKey keys the checkAnswer a permission check's request reads
-// its answer into.
-type checkAnswerKey struct{}
-
-// checkAnswer is why an action check refused: context.reason and
-// context.refused_side of AuthZEN's answer, which pontive-go's authz.Check
-// reads into its bool and drops.
-type checkAnswer struct {
-	reason, refusedSide string
-}
-
-// checkReader reads the reason of an action check's answer into the
-// request's checkAnswer, and hands the answer on unchanged.
-type checkReader struct {
-	next http.RoundTripper
-}
-
-// maxCheckAnswer bounds the AuthZEN answer checkReader reads.
-const maxCheckAnswer = 1 << 20
-
-func (t checkReader) RoundTrip(req *http.Request) (*http.Response, error) {
-	res, err := t.next.RoundTrip(req)
-	ans, _ := req.Context().Value(checkAnswerKey{}).(*checkAnswer)
-	if err != nil || ans == nil || res.StatusCode/100 != 2 || !strings.HasSuffix(req.URL.Path, "/evaluation") {
-		return res, err
-	}
-	body, err := io.ReadAll(io.LimitReader(res.Body, maxCheckAnswer))
-	_ = res.Body.Close()
-	if err != nil {
-		return nil, err
-	}
-	res.Body = io.NopCloser(bytes.NewReader(body))
-	var answer struct {
-		Context struct {
-			Reason      string `json:"reason"`
-			RefusedSide string `json:"refused_side"`
-		} `json:"context"`
-	}
-	if json.Unmarshal(body, &answer) == nil {
-		ans.reason, ans.refusedSide = answer.Context.Reason, answer.Context.RefusedSide
-	}
-	return res, nil
 }
