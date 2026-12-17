@@ -1,0 +1,136 @@
+package extauthz
+
+import (
+	"encoding/json"
+	"net/http"
+	"slices"
+	"strings"
+
+	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
+	authv3 "github.com/envoyproxy/go-control-plane/envoy/service/auth/v3"
+	typev3 "github.com/envoyproxy/go-control-plane/envoy/type/v3"
+	pontive "github.com/pontivehq/pontive-go"
+	"github.com/pontivehq/pontive-go/resourceserver"
+	rpcstatus "google.golang.org/genproto/googleapis/rpc/status"
+	"google.golang.org/grpc/codes"
+)
+
+// The headers an allow sets on the upstream request (pontive-spec 58 D9,
+// §6.4). The rest of §6.4's set comes with the decisions.
+const (
+	headerSub      = "x-pontive-sub"
+	headerClientID = "x-pontive-client-id"
+)
+
+// allow is an OK answer: the principal's headers set, every other
+// x-pontive-* header the client sent removed. A header Tollgate sets
+// overwrites the client's, so it is not also listed for removal: a gateway
+// that applies removals after it sets headers would take Tollgate's away.
+func allow(r *request, p *resourceserver.Principal) *authv3.CheckResponse {
+	var set []*corev3.HeaderValueOption
+	var names []string
+	add := func(name, value string) {
+		if value == "" {
+			return
+		}
+		set = append(set, header(name, value, corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD))
+		names = append(names, name)
+	}
+	if p != nil {
+		add(headerSub, p.Sub)
+		add(headerClientID, p.ClientID)
+	}
+	var remove []string
+	for _, name := range r.clientPontiveHeaders() {
+		if !slices.Contains(names, name) {
+			remove = append(remove, name)
+		}
+	}
+	slices.Sort(remove)
+	return &authv3.CheckResponse{
+		Status: &rpcstatus.Status{Code: int32(codes.OK)},
+		HttpResponse: &authv3.CheckResponse_OkResponse{OkResponse: &authv3.OkHttpResponse{
+			Headers:         set,
+			HeadersToRemove: remove,
+		}},
+	}
+}
+
+// deny is a denial carrying resp: its status, headers and body go to the
+// client as they are, a 200 MCP tool error included.
+func deny(resp *pontive.Response) *authv3.CheckResponse {
+	code := codes.PermissionDenied
+	if resp.Status == http.StatusUnauthorized {
+		code = codes.Unauthenticated
+	}
+	status := resp.Status
+	if status == 0 {
+		status = http.StatusOK
+	}
+	if _, defined := typev3.StatusCode_name[int32(status)]; !defined { //nolint:gosec // an HTTP status fits
+		status = http.StatusForbidden
+	}
+	names := make([]string, 0, len(resp.Header))
+	for name := range resp.Header {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	var headers []*corev3.HeaderValueOption
+	for _, name := range names {
+		for i, v := range resp.Header[name] {
+			action := corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD
+			if i > 0 {
+				action = corev3.HeaderValueOption_APPEND_IF_EXISTS_OR_ADD
+			}
+			headers = append(headers, header(strings.ToLower(name), v, action))
+		}
+	}
+	return &authv3.CheckResponse{
+		Status: &rpcstatus.Status{Code: int32(code)},
+		HttpResponse: &authv3.CheckResponse_DeniedResponse{DeniedResponse: &authv3.DeniedHttpResponse{
+			Status:  &typev3.HttpStatus{Code: typev3.StatusCode(status)}, //nolint:gosec // an HTTP status fits
+			Headers: headers,
+			Body:    string(resp.Body),
+		}},
+	}
+}
+
+func header(name, value string, action corev3.HeaderValueOption_HeaderAppendAction) *corev3.HeaderValueOption {
+	return &corev3.HeaderValueOption{
+		Header:       &corev3.HeaderValue{Key: name, Value: value},
+		AppendAction: action,
+	}
+}
+
+// jsonResponse is an answer with a JSON body, as the SDK writes its own:
+// Content-Type application/json, Cache-Control no-store, a closing newline.
+func jsonResponse(status int, body any) *pontive.Response {
+	b, err := json.Marshal(body)
+	if err == nil {
+		b = append(b, '\n')
+	}
+	return &pontive.Response{
+		Status: status,
+		Header: http.Header{"Content-Type": {"application/json"}, "Cache-Control": {"no-store"}},
+		Body:   b,
+	}
+}
+
+// jsonrpcError is an answer with a JSON-RPC error for no one message: a
+// batch's, or a body's as a whole.
+func jsonrpcError(status, code int, message string) *pontive.Response {
+	return jsonResponse(status, map[string]any{
+		"jsonrpc": "2.0", "id": nil,
+		"error": map[string]any{"code": code, "message": message},
+	})
+}
+
+// textResponse is an answer as net/http's http.Error writes it, the SDK's
+// middleware's for a body it cannot read.
+func textResponse(status int, text string) *pontive.Response {
+	return &pontive.Response{
+		Status: status,
+		Header: http.Header{"Content-Type": {"text/plain; charset=utf-8"}, "X-Content-Type-Options": {"nosniff"}},
+		Body:   []byte(text + "\n"),
+	}
+}

@@ -1,0 +1,37 @@
+# tollgate.yaml: one registered API
+version: 1
+resource: https://mcp.acme.com/mcp            # the API's identifier: tokens must carry it in aud
+issuers: [https://acme.auth.us.pontive.app]
+api_id: api_7Hc2                               # its scopes and their tools, read from Pontive
+unmapped: verify                               # verify | deny
+
+mcp:
+  path: /mcp
+  tools:
+    pay_invoice:
+      permission: invoice_pay
+      resource: { type: invoice, id: mcp.tool.arguments.invoice_id }
+      feature: ai_credits
+      quantity: "12"
+      summary: '"Pay invoice " + mcp.tool.arguments.invoice_id'
+    search_docs:                                 # no feature: asked live, never charged
+      permission: doc_search
+      resource: { type: project, id: mcp.tool.arguments.project_id }
+    list_files:                                  # its scope alone, even with unmapped: deny
+
+routes:
+  - match: { method: POST, path: "/v1/invoices/{id}/pay" }
+    scopes: [invoices:pay]
+    permission: invoice_pay
+    resource: { type: invoice, id: route.id }
+    feature: ai_credits
+    quantity: "12"
+    transaction_id: request.headers["idempotency-key"]
+  - match: { method: POST, path: "/v1/invoices/{id}/refund" }
+    scopes: [invoices:pay]
+    permission: invoice_refund
+    resource: { type: invoice, id: route.id }
+    feature: ai_credits
+    transaction_id: attempt                      # a retry may be charged twice
+  - match: { method: GET, path: /v1/invoices }
+    scopes: [invoices:read]
