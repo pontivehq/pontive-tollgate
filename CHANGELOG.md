@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.4](https://github.com/pontivehq/tollgate/compare/v0.1.3...v0.1.4) (2026-12-18)
+
+
+### Bug Fixes
+
+* **deps:** pontive-go v0.23.9, the calls a caller can fix answered as CallerErrors in the same words ([3b334fa](https://github.com/pontivehq/tollgate/commit/3b334fa6900ba48e3487837138fd85868807a959))
+
 ## [0.1.3](https://github.com/pontivehq/tollgate/compare/v0.1.2...v0.1.3) (2026-12-17)
 
 
