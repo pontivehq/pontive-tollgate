@@ -3,6 +3,7 @@ package extauthz
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"net/http"
@@ -1044,6 +1045,158 @@ func TestRefusalsHoldNoErrorText(t *testing.T) {
 		noErrorText(t, name+", a decision on MCP", f.check(t, tool(5, `{"invoice_id":"INV-1"}`)))
 		noErrorText(t, name+", an action check on a route", f.check(t, checkRequest("GET", "/v1/invoices/inv_9", headers, "")))
 		noErrorText(t, name+", an action check on MCP", f.check(t, checkRequest("POST", "/mcp", headers, toolCall(6, "get_invoice", `{"invoice_id":"INV-1"}`))))
+	}
+}
+
+// An error found reading a call, a CEL evaluation's or a decoder's, may
+// quote what the caller sent: no answer carries its text, on a route, on
+// MCP or to a notification, whatever wraps it. The caller is told what to
+// change in Tollgate's words, or the SDK's (D8).
+func TestHostileInnerErrorsNeverAnswered(t *testing.T) {
+	const hostile = "HOSTILE<b>x</b>"
+	is := newIssuer(t)
+	f := newFixtureFor(t, is, fmt.Sprintf(`version: 1
+resource: %s
+issuers: [%s]
+scopes:
+  - key: invoices:pay
+    tools: [{name: pay_invoice}]
+mcp:
+  path: /mcp
+  tools:
+    pay_invoice:
+      permission: invoice_pay
+      resource: { type: invoice, id: 'mcp.tool.arguments.ids[mcp.tool.arguments.pick]' }
+      feature: ai_credits
+      quantity: mcp.tool.arguments.amount
+routes:
+  - match: { method: POST, path: "/v1/invoices/{id}/pay" }
+    scopes: [invoices:pay]
+    permission: invoice_pay
+    resource: { type: invoice, id: route.id }
+    feature: ai_credits
+    quantity: request.headers["x-amount"]
+`, resource, is.url), nil)
+	headers := f.bearer(t, delegated())
+	headers["mcp-session-id"], headers["idempotency-key"] = "s1", "k1"
+	with := func(name, value string) map[string]string {
+		h := maps.Clone(headers)
+		h[name] = value
+		return h
+	}
+	// Each evaluation error below quotes the hostile value: CEL's "no such
+	// key: …", and the quantity's `produced "…", not a decimal above zero`.
+	badID := `{"ids":{"a":"INV-1"},"pick":"` + hostile + `"}`
+	badAmount := `{"ids":{"a":"INV-1"},"pick":"a","amount":"` + hostile + `"}`
+	notification := func(args string) *authv3.CheckRequest {
+		return checkRequest("POST", "/mcp", headers, `{"jsonrpc":"2.0","method":"tools/call","params":{"name":"pay_invoice","arguments":`+args+`}}`)
+	}
+	cases := []struct {
+		name   string
+		req    *authv3.CheckRequest
+		status int
+		text   string
+		// logged is whether the log may hold the inner error: a decoder's
+		// quotes no more than the escape it refused; an evaluation's is
+		// never logged, since it may quote any value the expression read.
+		logged bool
+	}{
+		{
+			name: "a resource.id CEL cannot read, on MCP", status: http.StatusOK,
+			req:  checkRequest("POST", "/mcp", headers, toolCall(1, "pay_invoice", badID)),
+			text: `The tool "pay_invoice" was not run: it could not be decided: the gateway could not read the call's resource.id from it.`,
+		},
+		{
+			name: "a quantity that is no decimal, on MCP", status: http.StatusOK,
+			req:  checkRequest("POST", "/mcp", headers, toolCall(2, "pay_invoice", badAmount)),
+			text: `The tool "pay_invoice" was not run: it could not be decided: the gateway could not read the call's quantity from it.`,
+		},
+		{
+			name: "a resource.id CEL cannot read, in a notification", status: http.StatusBadRequest,
+			req:  notification(badID),
+			text: "the gateway could not read the call's resource.id from it",
+		},
+		{
+			name: "a quantity that is no decimal, in a notification", status: http.StatusBadRequest,
+			req:  notification(badAmount),
+			text: "the gateway could not read the call's quantity from it",
+		},
+		{
+			name: "a quantity that is no decimal, on a route", status: http.StatusBadRequest,
+			req:  checkRequest("POST", "/v1/invoices/inv_1/pay", with("x-amount", hostile), ""),
+			text: "the gateway could not read the call's quantity from it",
+		},
+		{
+			name: "a query that does not decode, on a route", status: http.StatusBadRequest,
+			req:  checkRequest("POST", "/v1/invoices/inv_1/pay?q=%zq&"+hostile, with("x-amount", "1"), ""),
+			text: "the call's query string does not decode", logged: true,
+		},
+	}
+	marks := []string{"HOSTILE", "%zq", "no such key", "not a decimal", "invalid URL escape", "mcp.tool.arguments", "request.headers"}
+	for _, c := range cases {
+		d := denied(t, f.check(t, c.req), c.status)
+		for _, mark := range marks {
+			if strings.Contains(d.GetBody(), mark) {
+				t.Errorf("%s: the answer holds %q: %s", c.name, mark, d.GetBody())
+			}
+		}
+		got := ""
+		if c.status == http.StatusOK {
+			got = toolText(t, d)
+		} else {
+			e, _ := jsonBody(t, d)["error"].(map[string]any)
+			if e["code"] != "invalid_request" {
+				t.Errorf("%s: %s", c.name, d.GetBody())
+			}
+			got, _ = e["message"].(string)
+		}
+		if got != c.text {
+			t.Errorf("%s:\n%s\nwant\n%s", c.name, got, c.text)
+		}
+		if !c.logged && strings.Contains(f.logs.String(), "HOSTILE") {
+			t.Errorf("%s: the log holds the value the expression read: %s", c.name, f.logs)
+		}
+	}
+	if n := f.pontive.asked(); n != 0 {
+		t.Errorf("Pontive was asked %d times about calls that cannot be decided", n)
+	}
+
+	// Whatever wraps the inner error, every kind of call that cannot be
+	// decided as sent is answered in words of Tollgate's own or the SDK's,
+	// over HTTP and as a tool error.
+	inner := errors.New(hostile)
+	for _, c := range []struct {
+		name string
+		err  error
+		text string
+	}{
+		{"an evaluation", &evalError{field: "summary", src: "mcp.tool.arguments.s", err: inner},
+			"the gateway could not read the call's summary from it"},
+		{"a caller error", &decisions.CallerError{Message: "the call's query string does not decode", Err: inner},
+			"the call's query string does not decode"},
+		{"a wrapped caller error", fmt.Errorf("%w: %w", inner, &decisions.CallerError{Message: "the call's arguments do not decode", Err: inner}),
+			"the call's arguments do not decode"},
+		{"an invalid request the SDK did not word", fmt.Errorf("%w: %w", decisions.ErrInvalidRequest, inner),
+			"the gateway could not build a decision from the call"},
+	} {
+		for _, tool := range []string{"", "pay_invoice"} {
+			for _, id := range []json.RawMessage{json.RawMessage("7"), nil} {
+				r := &request{method: http.MethodPost, path: "/mcp"}
+				d := f.srv.answerRefusal(r, nil, "pay_invoice", tool, id, refusalOf(c.err)).GetDeniedResponse()
+				if strings.Contains(d.GetBody(), "HOSTILE") {
+					t.Errorf("%s, tool %q, id %s: the answer holds the inner error: %s", c.name, tool, id, d.GetBody())
+				}
+				got, want := "", c.text
+				if tool != "" && id != nil {
+					got, want = toolText(t, d), `The tool "pay_invoice" was not run: it could not be decided: `+c.text+"."
+				} else if e, ok := jsonBody(t, d)["error"].(map[string]any); ok && e["code"] == "invalid_request" {
+					got, _ = e["message"].(string)
+				}
+				if got != want {
+					t.Errorf("%s, tool %q, id %s: %s; want %q", c.name, tool, id, d.GetBody(), want)
+				}
+			}
+		}
 	}
 }
 

@@ -349,8 +349,10 @@ func checkApproval(c *call, in inputs) approval.Context {
 // entry's expression, else the Idempotency-Key header. With none the call
 // is not run, transaction_id_required. An expression naming what the call
 // does not carry gives none. One the decision route would refuse, not 1 to
-// 128 printable ASCII characters, is invalid_request, saying where the
-// caller sets one.
+// 128 printable ASCII characters, is invalid_request, a
+// *decisions.CallerError saying where the caller sets one: on MCP the
+// SDK's ToolTransactionID says it of an idempotency_key argument or a
+// session's id, in the words Tollgate used before the SDK did.
 func transactionID(r *request, c *call) (string, error) {
 	e := c.entry
 	if e.Attempt {
@@ -367,31 +369,25 @@ func transactionID(r *request, c *call) (string, error) {
 			mapped = v
 		}
 	}
-	// Where the caller sets the transaction id, when the map does not.
-	hint := "send the call again with an Idempotency-Key header of " + transactionIDForm
 	var txn string
 	switch {
+	case mapped != "":
+		txn = mapped
 	case c.tool != "":
-		var err error
-		if txn, err = decisions.ToolTransactionID(mapped, c.args, c.session, c.id); err != nil {
-			return "", err
-		}
-		hint = "call again with an " + decisions.IdempotencyKeyArgument + " argument of " + transactionIDForm
+		return decisions.ToolTransactionID("", c.args, c.session, c.id)
 	case e.TransactionID == nil:
 		txn = r.get("Idempotency-Key")
-	default:
-		txn = mapped
 	}
 	if txn == "" {
 		return "", fmt.Errorf("%w: the route's call carries no Idempotency-Key header, and its entry gives none", decisions.ErrTransactionIDRequired)
 	}
 	if problem := transactionIDProblem(txn); problem != "" {
-		text := "the call's transaction id is invalid; " + hint
+		text := "the call's transaction id is invalid; send the call again with an Idempotency-Key header of " + transactionIDForm
 		if mapped != "" {
 			// The map's own expression gave it: the caller cannot choose another.
 			text = "the call's transaction id, as the gateway reads it from the call, is not " + transactionIDForm
 		}
-		return "", &invalidCall{text: text, cause: errors.New(problem)}
+		return "", &decisions.CallerError{Message: text, Err: errors.New(problem)}
 	}
 	return txn, nil
 }
@@ -455,29 +451,20 @@ func (e *evalError) Error() string { return e.field + ": " + e.err.Error() }
 
 func (e *evalError) Unwrap() []error { return []error{e.err, decisions.ErrInvalidRequest} }
 
-// invalidCall is a call that cannot be decided as sent, in words for its
-// caller: GatewayErrorResponse answers ErrInvalidRequest with the error's
-// text, and GatewayToolResultText says it in the tool error, so that text
-// is never an error chain's, which names Tollgate's and pontive-go's own
-// packages and what the caller cannot act on. cause is logged.
-type invalidCall struct {
-	text  string
-	cause error
-}
-
-func (e *invalidCall) Error() string { return e.text }
-
-func (e *invalidCall) Unwrap() error { return decisions.ErrInvalidRequest }
-
-// invalidCallOf is the invalidCall an ErrInvalidRequest is answered as:
-// its own, or a plain one for an error Tollgate did not word, which
-// pontive-go's decisions client raises before it sends anything.
-func invalidCallOf(err error) *invalidCall {
-	var ic *invalidCall
-	if errors.As(err, &ic) {
-		return ic
+// invalidCallOf is the *decisions.CallerError a call that cannot be
+// decided as sent is answered with: 400 invalid_request on a route, and on
+// MCP a tool error, saying its Message and never an error's own text,
+// which may quote what the caller sent or name Tollgate's and pontive-go's
+// packages. err's own, which Tollgate or the SDK worded for the caller; or
+// for any other ErrInvalidRequest, which pontive-go's decisions client
+// raises before it sends anything, one in Tollgate's words, with err for
+// the log.
+func invalidCallOf(err error) *decisions.CallerError {
+	var caller *decisions.CallerError
+	if errors.As(err, &caller) {
+		return caller
 	}
-	return &invalidCall{text: "the gateway could not build a decision from the call", cause: err}
+	return &decisions.CallerError{Message: "the gateway could not build a decision from the call", Err: err}
 }
 
 // refusal is a decision's or a check's error as Tollgate answers it: the
@@ -491,10 +478,6 @@ type refusal struct {
 	// http answers an MCP client over HTTP, as for 401 and 403
 	// insufficient_scope, which it acts on (D8).
 	http bool
-	// invalid is a call that cannot be decided as sent: 400
-	// invalid_request on a route, as the SDK's middleware answers a call it
-	// cannot build, and a tool error saying why on MCP.
-	invalid bool
 	// why is the log line's reason; err's text when "".
 	why string
 }
@@ -517,7 +500,7 @@ func refusalOf(err error) refusal {
 	case errors.As(err, &ev):
 		// The caller is told which of the call's values could not be read,
 		// the log the expression too; neither the value it read.
-		return refusal{err: &invalidCall{text: "the gateway could not read the call's " + ev.field + " from it"}, reason: "invalid_request", invalid: true,
+		return refusal{err: &decisions.CallerError{Message: "the gateway could not read the call's " + ev.field + " from it"}, reason: "invalid_request",
 			why: fmt.Sprintf("the entry's %s, %s, could not be evaluated for the call", ev.field, ev.src)}
 	case errors.Is(err, decisions.ErrTransactionIDRequired):
 		return refusal{err: err, reason: "transaction_id_required"}
@@ -553,12 +536,7 @@ func refusalOf(err error) refusal {
 	case errors.As(err, &apiErr) && apiErr.Code == resourceserver.CodeInvalidToken:
 		return refusalOf(pontiveRefusedToken())
 	case errors.Is(err, decisions.ErrInvalidRequest):
-		ic := invalidCallOf(err)
-		why := ic.text
-		if ic.cause != nil {
-			why += ": " + ic.cause.Error()
-		}
-		return refusal{err: ic, reason: "invalid_request", invalid: true, why: why}
+		return refusal{err: invalidCallOf(err), reason: "invalid_request"}
 	case errors.As(err, &apiErr) && apiErr.StatusCode < http.StatusInternalServerError &&
 		apiErr.StatusCode != http.StatusUnauthorized && apiErr.StatusCode != http.StatusForbidden:
 		// A request Pontive refused as malformed: this build's or the map's

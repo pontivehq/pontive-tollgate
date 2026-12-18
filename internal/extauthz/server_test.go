@@ -250,16 +250,19 @@ func TestTokens(t *testing.T) {
 		t.Errorf("MCP challenge %q", got)
 	}
 
-	bad := map[string]string{
-		"wrong audience":  f.is.token(t, "https://api.acme.test/other", nil),
-		"expired":         f.is.token(t, resource, map[string]any{"exp": 1700000000}),
-		"not yet valid":   f.is.token(t, resource, map[string]any{"nbf": 4102444800}),
-		"an ID token":     f.is.sign(t, f.is.key, "JWT", map[string]any{"iss": f.is.url, "sub": "user_alice", "aud": resource, "exp": 4102444800}),
-		"unknown issuer":  other.token(t, resource, nil),
-		"wrong signature": f.is.sign(t, other.key, "at+jwt", map[string]any{"iss": f.is.url, "sub": "user_alice", "aud": resource, "exp": 4102444800}),
-		"not a JWT":       "abc.def",
+	// Each is refused with its cause's own words as the error_description,
+	// never a decoder's text.
+	bad := map[string]struct{ token, description string }{
+		"wrong audience":  {f.is.token(t, "https://api.acme.test/other", nil), "the token is not for this audience"},
+		"expired":         {f.is.token(t, resource, map[string]any{"exp": 1700000000}), "the token has expired"},
+		"not yet valid":   {f.is.token(t, resource, map[string]any{"nbf": 4102444800}), "the token is not valid yet"},
+		"an ID token":     {f.is.sign(t, f.is.key, "JWT", map[string]any{"iss": f.is.url, "sub": "user_alice", "aud": resource, "exp": 4102444800}), "the token's type is not accepted"},
+		"unknown issuer":  {other.token(t, resource, nil), "the token's issuer is not accepted"},
+		"wrong signature": {f.is.sign(t, other.key, "at+jwt", map[string]any{"iss": f.is.url, "sub": "user_alice", "aud": resource, "exp": 4102444800}), "the token's signature does not verify"},
+		"not a JWT":       {"abc.def", "the token is not a JWT"},
 	}
-	for name, token := range bad {
+	for name, c := range bad {
+		token := c.token
 		for _, req := range []*authv3.CheckRequest{
 			checkRequest("GET", "/v1/invoices", map[string]string{"authorization": "Bearer " + token}, ""),
 			checkRequest("POST", "/mcp", map[string]string{"authorization": "Bearer " + token}, toolCall(1, "read_file", "{}")),
@@ -269,8 +272,8 @@ func TestTokens(t *testing.T) {
 			if !strings.Contains(challenge, `error="invalid_token"`) || !strings.Contains(challenge, `resource_metadata="`+metadataURL+`"`) {
 				t.Errorf("%s: challenge %q", name, challenge)
 			}
-			if jsonBody(t, d)["error"] != "invalid_token" {
-				t.Errorf("%s: body %s", name, d.GetBody())
+			if body := jsonBody(t, d); body["error"] != "invalid_token" || body["error_description"] != c.description {
+				t.Errorf("%s: body %s; want the error_description %q", name, d.GetBody(), c.description)
 			}
 		}
 		if strings.Contains(f.logs.String(), token) {

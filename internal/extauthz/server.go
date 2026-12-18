@@ -277,10 +277,9 @@ func (s *Server) checkRoute(ctx context.Context, r *request) (*authv3.CheckRespo
 	}
 	c := &call{entry: &route.Entry, vars: varsOf(r, p)}
 	c.vars.Route = params
+	// A query that does not decode is the SDK's *decisions.CallerError,
+	// "the call's query string does not decode".
 	if c.what, err = routeCall(r, route, params); err != nil {
-		if errors.Is(err, decisions.ErrInvalidRequest) {
-			err = &invalidCall{text: "the call's query string does not decode", cause: err}
-		}
 		return s.refuseCall(r, p, c, err), nil
 	}
 	return s.decide(ctx, r, p, c)
