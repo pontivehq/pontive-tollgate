@@ -225,7 +225,7 @@ func httpClient(base *http.Client, m *mapfile.Map, metrics *observe.Metrics, tra
 	c.Transport = observe.Transport(c.Transport, metrics, tracer, func(req *http.Request) string {
 		path := strings.TrimSuffix(req.URL.Path, "/")
 		switch {
-		case path == "/v1/decisions" || strings.HasPrefix(path, "/v1/decisions/") ||
+		case strings.HasPrefix(path, "/v1/transactions/") ||
 			strings.HasPrefix(path, "/v1/entitlements/"):
 			return observe.CallDecision
 		case strings.HasPrefix(path, "/access/v1/"):

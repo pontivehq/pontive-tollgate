@@ -24,9 +24,9 @@ import (
 
 	authv3 "github.com/envoyproxy/go-control-plane/envoy/service/auth/v3"
 	pontive "github.com/pontivehq/pontive-go"
-	"github.com/pontivehq/pontive-go/decisions"
 	"github.com/pontivehq/pontive-go/management"
 	"github.com/pontivehq/pontive-go/resourceserver"
+	"github.com/pontivehq/pontive-go/transactions"
 	"go.opentelemetry.io/otel/trace"
 	"go.opentelemetry.io/otel/trace/noop"
 	"google.golang.org/grpc"
@@ -277,7 +277,7 @@ func (s *Server) checkRoute(ctx context.Context, r *request) (*authv3.CheckRespo
 	}
 	c := &call{entry: &route.Entry, vars: varsOf(r, p)}
 	c.vars.Route = params
-	// A query that does not decode is the SDK's *decisions.CallerError,
+	// A query that does not decode is the SDK's *transactions.CallerError,
 	// "the call's query string does not decode".
 	if c.what, err = routeCall(r, route, params); err != nil {
 		return s.refuseCall(r, p, c, err), nil
@@ -351,7 +351,7 @@ func (s *Server) checkTool(ctx context.Context, r *request, p *resourceserver.Pr
 	c := &call{
 		entry:   e,
 		vars:    varsOf(r, p),
-		what:    decisions.Call{Name: tc.Name, Arguments: tc.Arguments},
+		what:    transactions.Call{Name: tc.Name, Arguments: tc.Arguments},
 		tool:    tc.Name,
 		args:    tc.Arguments,
 		id:      msg.ID,
@@ -437,7 +437,7 @@ func (s *Server) gateTool(ctx context.Context, p *resourceserver.Principal, name
 		if ctx.Err() != nil {
 			return false, nil, ctx.Err()
 		}
-		u := &decisions.UnavailableError{Half: decisions.HalfAuthorization, Err: err}
+		u := &transactions.UnavailableError{Half: transactions.HalfAuthorization, Err: err}
 		return false, &refusal{err: u, reason: "authorization_unavailable", failed: true,
 			why: "the API's scopes could not be read, and tool calls are refused until they are: " + err.Error()}, nil
 	}

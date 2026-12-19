@@ -138,7 +138,7 @@ func (s *standin) routes() http.Handler {
 		}
 	})
 	// The decision route, AuthZEN and billing's consume, each counted.
-	mux.HandleFunc("POST /v1/decisions", s.keyed("decisions", s.decide))
+	mux.HandleFunc("POST /v1/transactions/authorize", s.keyed("decisions", s.decide))
 	mux.HandleFunc("POST /access/v1/evaluation", s.keyed("checks", s.evaluate))
 	mux.HandleFunc("POST /v1/entitlements/consume", s.keyed("consumes", s.consume))
 	mux.HandleFunc("POST /test/decisions", func(w http.ResponseWriter, r *http.Request) {

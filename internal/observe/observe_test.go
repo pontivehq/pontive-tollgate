@@ -146,7 +146,7 @@ func TestTransport(t *testing.T) {
 	})}
 
 	ctx, parent := tp.Tracer("test").Start(context.Background(), "Check")
-	for _, path := range []string{"/v1/apis/api_1", "/v1/decisions"} {
+	for _, path := range []string{"/v1/apis/api_1", "/v1/transactions/authorize"} {
 		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, upstream.URL+path, nil)
 		res, err := client.Do(req)
 		if err != nil {
@@ -156,7 +156,7 @@ func TestTransport(t *testing.T) {
 	}
 	parent.End()
 	// No answer at all.
-	req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://127.0.0.1:1/v1/decisions", nil)
+	req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://127.0.0.1:1/v1/transactions/authorize", nil)
 	if res, err := client.Do(req); err == nil {
 		_ = res.Body.Close()
 		t.Fatal("a closed port answered")

@@ -13,8 +13,8 @@ import (
 	"time"
 
 	authv3 "github.com/envoyproxy/go-control-plane/envoy/service/auth/v3"
-	"github.com/pontivehq/pontive-go/decisions"
 	"github.com/pontivehq/pontive-go/resourceserver"
+	"github.com/pontivehq/pontive-go/transactions"
 
 	"github.com/pontivehq/tollgate/internal/observe"
 )
@@ -64,7 +64,7 @@ func errorCode(t *testing.T, d *authv3.DeniedHttpResponse) string {
 	return ""
 }
 
-func digestOf(t *testing.T, c decisions.Call) string {
+func digestOf(t *testing.T, c transactions.Call) string {
 	t.Helper()
 	d, err := c.Digest()
 	if err != nil {
@@ -105,10 +105,10 @@ func TestDecisionOnARoute(t *testing.T) {
 	resp := f.check(t, checkRequest("POST", "/v1/invoices/inv_1/pay?expand=lines&expand=customer", headers, ""))
 	ok := allowed(t, resp)
 
-	call := digestOf(t, decisions.Call{Name: "POST /v1/invoices/{id}/pay", Arguments: map[string]any{
+	call := digestOf(t, transactions.Call{Name: "POST /v1/invoices/{id}/pay", Arguments: map[string]any{
 		"path": map[string]string{"id": "inv_1"}, "query": map[string][]string{"expand": {"lines", "customer"}},
 	}})
-	got := f.pontive.recorded("/v1/decisions")
+	got := f.pontive.recorded("/v1/transactions/authorize")
 	if len(got) != 1 {
 		t.Fatalf("%d decisions", len(got))
 	}
@@ -181,10 +181,10 @@ func TestDecisionOnATool(t *testing.T) {
 	if got := headerValue(ok.GetHeaders(), "x-pontive-transaction-id"); got != "923eea59b0961ff10b5218f5cebc54a2:17" {
 		t.Errorf("x-pontive-transaction-id = %q", got)
 	}
-	got := f.pontive.recorded("/v1/decisions")
+	got := f.pontive.recorded("/v1/transactions/authorize")
 	sameJSON(t, got[0], `{"token":"`+token+`","audience":"`+resource+`","permission":"invoice_pay",
 		"resource":{"type":"invoice","id":"INV-0042"},"mode":"consume","feature":"ai_credits","quantity":"12",
-		"transaction_id":"923eea59b0961ff10b5218f5cebc54a2:17","call_digest":"`+digestOf(t, decisions.Call{Name: "pay_invoice", Arguments: json.RawMessage(args)})+`",
+		"transaction_id":"923eea59b0961ff10b5218f5cebc54a2:17","call_digest":"`+digestOf(t, transactions.Call{Name: "pay_invoice", Arguments: json.RawMessage(args)})+`",
 		"approval":{"summary":"Call pay_invoice","details_digest":"`+argumentsDigest(t, args)+`"}}`)
 
 	// A session id of any length, agentgateway's 228 characters say, is
@@ -259,7 +259,7 @@ func TestTransactionIDs(t *testing.T) {
 	if got := headerValue(ok.GetHeaders(), "x-pontive-transaction-id"); got != "note-1" {
 		t.Errorf("x-pontive-transaction-id = %q", got)
 	}
-	got := f.pontive.recorded("/v1/decisions")
+	got := f.pontive.recorded("/v1/transactions/authorize")
 	last := got[len(got)-1]
 	// The quantity and the summary the entry's expressions computed.
 	if last["quantity"] != "4" || !reflect.DeepEqual(last["approval"], map[string]any{"summary": "Write note n_12"}) {
@@ -295,7 +295,7 @@ func TestPermissionCheck(t *testing.T) {
 		"context":{"approval":{"summary":"Call get_invoice","details_digest":"`+argumentsDigest(t, `{"invoice_id":"inv_9"}`)+`"}}}`)
 	sameJSON(t, got[2], `{`+subject+`,"action":{"name":"settings_manage"},"resource":{"type":"org","id":"org_acme"},
 		"context":{"approval":{}}}`)
-	if len(f.pontive.recorded("/v1/decisions")) != 0 {
+	if len(f.pontive.recorded("/v1/transactions/authorize")) != 0 {
 		t.Error("a permission alone made a decision")
 	}
 
@@ -620,7 +620,7 @@ func TestConsumeBusy(t *testing.T) {
 		return fakeAnswer{body: allowedDecision(body, false)}
 	}, nil, nil)
 	allowed(t, f.check(t, checkRequest("POST", "/v1/invoices/inv_1/pay", headers, "")))
-	got := f.pontive.recorded("/v1/decisions")
+	got := f.pontive.recorded("/v1/transactions/authorize")
 	if len(got) != 2 || !reflect.DeepEqual(got[0], got[1]) {
 		t.Errorf("decisions %v", got)
 	}
@@ -681,7 +681,7 @@ func TestNoDeadline(t *testing.T) {
 	if took >= DefaultDecisionTimeout-answerMargin {
 		t.Errorf("answered in %v", took)
 	}
-	if n := len(f.pontive.recorded("/v1/decisions")); n != 2 {
+	if n := len(f.pontive.recorded("/v1/transactions/authorize")); n != 2 {
 		t.Errorf("%d decisions; want one per Check, no retry", n)
 	}
 }
@@ -707,11 +707,11 @@ func TestBusyRetriesEndInTime(t *testing.T) {
 	if took < time.Second || took >= timeout-answerMargin {
 		t.Errorf("answered in %v; want after the one retry, within %v", took, timeout-answerMargin)
 	}
-	if n := len(f.pontive.recorded("/v1/decisions")); n != 2 {
+	if n := len(f.pontive.recorded("/v1/transactions/authorize")); n != 2 {
 		t.Errorf("%d decisions; want 2", n)
 	}
 	time.Sleep(1200 * time.Millisecond)
-	if n := len(f.pontive.recorded("/v1/decisions")); n != 2 {
+	if n := len(f.pontive.recorded("/v1/transactions/authorize")); n != 2 {
 		t.Errorf("%d decisions after the answer; want 2", n)
 	}
 
@@ -825,7 +825,7 @@ func TestLateWrites(t *testing.T) {
 	if len(got) != 2 {
 		t.Fatalf("%d consumes", len(got))
 	}
-	call := digestOf(t, decisions.Call{Name: "POST /v1/invoices/{id}/pay", Arguments: map[string]any{"path": map[string]string{"id": "inv_2"}, "query": map[string][]string{}}})
+	call := digestOf(t, transactions.Call{Name: "POST /v1/invoices/{id}/pay", Arguments: map[string]any{"path": map[string]string{"id": "inv_2"}, "query": map[string][]string{}}})
 	sameJSON(t, got[1], `{"subject":{"type":"organization","id":"org_acme"},"feature":"ai_credits","transaction_id":"k2",
 		"actor":{"type":"agent","id":"agt_research","instance":"pod-7f3"},"on_behalf_of":{"type":"user","id":"user_alice"},
 		"record_only":true,"call_digest":"`+call+`"}`)
@@ -1172,11 +1172,11 @@ routes:
 	}{
 		{"an evaluation", &evalError{field: "summary", src: "mcp.tool.arguments.s", err: inner},
 			"the gateway could not read the call's summary from it"},
-		{"a caller error", &decisions.CallerError{Message: "the call's query string does not decode", Err: inner},
+		{"a caller error", &transactions.CallerError{Message: "the call's query string does not decode", Err: inner},
 			"the call's query string does not decode"},
-		{"a wrapped caller error", fmt.Errorf("%w: %w", inner, &decisions.CallerError{Message: "the call's arguments do not decode", Err: inner}),
+		{"a wrapped caller error", fmt.Errorf("%w: %w", inner, &transactions.CallerError{Message: "the call's arguments do not decode", Err: inner}),
 			"the call's arguments do not decode"},
-		{"an invalid request the SDK did not word", fmt.Errorf("%w: %w", decisions.ErrInvalidRequest, inner),
+		{"an invalid request the SDK did not word", fmt.Errorf("%w: %w", transactions.ErrInvalidRequest, inner),
 			"the gateway could not build a decision from the call"},
 	} {
 		for _, tool := range []string{"", "pay_invoice"} {

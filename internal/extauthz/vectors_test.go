@@ -18,7 +18,7 @@ import (
 	"time"
 
 	authv3 "github.com/envoyproxy/go-control-plane/envoy/service/auth/v3"
-	"github.com/pontivehq/pontive-go/decisions"
+	"github.com/pontivehq/pontive-go/transactions"
 
 	"github.com/pontivehq/tollgate/internal/mapfile"
 )
@@ -30,7 +30,7 @@ import (
 // a map entry, each value a CEL literal, and the call a route or a tool
 // call the gateway sends.
 const (
-	decisionVectorsSHA256   = "78d048922891924d50c4e94a5ff0bd6a0c118b8bcc87c6d231195367a2700598"
+	decisionVectorsSHA256   = "959d13d89accf1051beb652156c54ea1b662c1b648293eb7dec4deb1833b9075"
 	callDigestVectorsSHA256 = "98fa17b0a7bd3113fc8b3c5f3d4167e7af831c3fff18e803b26419fd906dbf39"
 )
 
@@ -303,7 +303,7 @@ func runVector(t *testing.T, is *issuer, v *decisionVector, p vectorPrincipal, t
 		args = v.Options.Call.Arguments
 	}
 	if tool {
-		r.digest = digestOf(t, decisions.Call{Name: "pay_invoice", Arguments: args})
+		r.digest = digestOf(t, transactions.Call{Name: "pay_invoice", Arguments: args})
 		summary := "Call pay_invoice"
 		if v.Options.Approval != nil && v.Options.Approval.Summary != "" {
 			summary = v.Options.Approval.Summary
@@ -324,7 +324,7 @@ func runVector(t *testing.T, is *issuer, v *decisionVector, p vectorPrincipal, t
 		for name, value := range params {
 			req.SetPathValue(name, value)
 		}
-		call, err := decisions.RouteCall(req)
+		call, err := transactions.RouteCall(req)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -339,7 +339,7 @@ func runVector(t *testing.T, is *issuer, v *decisionVector, p vectorPrincipal, t
 	}
 
 	// The vector's exchanges, answered in order, then its background's.
-	before := len(f.pontive.recorded("/v1/decisions"))
+	before := len(f.pontive.recorded("/v1/transactions/authorize"))
 	exchanges := 0
 	f.pontive.answers(func(map[string]any) fakeAnswer {
 		if exchanges == len(v.Exchanges) {
@@ -354,7 +354,7 @@ func runVector(t *testing.T, is *issuer, v *decisionVector, p vectorPrincipal, t
 	if exchanges != len(v.Exchanges) {
 		t.Errorf("%d decision requests; want %d", exchanges, len(v.Exchanges))
 	}
-	sent := f.pontive.recorded("/v1/decisions")[before:]
+	sent := f.pontive.recorded("/v1/transactions/authorize")[before:]
 	for i, x := range v.Exchanges {
 		if i < len(sent) {
 			sameDecision(t, sent[i], expectedDecision(t, x.Request.Body, r.token, r.digest, r.approval))
@@ -362,7 +362,7 @@ func runVector(t *testing.T, is *issuer, v *decisionVector, p vectorPrincipal, t
 	}
 	r.answered(resp)
 
-	// What the decisions client remembers of each payer it was told about.
+	// What the transactions client remembers of each payer it was told about.
 	for _, m := range v.Remembers {
 		r.remembers(m)
 	}
@@ -528,7 +528,7 @@ func (r *vectorRun) payerToken(org string) string {
 	return r.f.is.token(r.t, r.p.Audience, claims)
 }
 
-// seed makes the decisions client remember m, as a decision answered
+// seed makes the transactions client remember m, as a decision answered
 // for its payer does. A Customer the caller names is never Tollgate's
 // payer, so it is not seeded.
 func (r *vectorRun) seed(m vectorMemory) {
@@ -549,7 +549,7 @@ func (r *vectorRun) seed(m vectorMemory) {
 	}
 }
 
-// remembers holds that the decisions client remembers m: a call for its
+// remembers holds that the transactions client remembers m: a call for its
 // payer while billing does not answer is let through for allow and
 // refused for deny.
 func (r *vectorRun) remembers(m vectorMemory) {
@@ -625,7 +625,7 @@ func TestCallDigestVectors(t *testing.T) {
 			}
 			f := newFixtureFor(t, is, mapText, nil)
 			allowed(t, f.check(t, req))
-			got := f.pontive.recorded("/v1/decisions")
+			got := f.pontive.recorded("/v1/transactions/authorize")
 			if len(got) != 1 || got[0]["call_digest"] != v.CallDigest {
 				t.Errorf("decisions %v; want call_digest %s", got, v.CallDigest)
 			}

@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	pontivedecisions "github.com/pontivehq/pontive-go/decisions"
+	pontivedecisions "github.com/pontivehq/pontive-go/transactions"
 )
 
 // The cases of pontive-spec 58 §10 that need a decision: the stand-in

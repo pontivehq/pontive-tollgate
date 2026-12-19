@@ -70,7 +70,7 @@ func (f *fakePontive) serve(w http.ResponseWriter, r *http.Request) {
 	var answer func(map[string]any) fakeAnswer
 	var fallback fakeAnswer
 	switch path {
-	case "/v1/decisions":
+	case "/v1/transactions/authorize":
 		f.decisions = append(f.decisions, body)
 		answer, fallback = f.decide, fakeAnswer{body: allowedDecision(body, false)}
 	case "/access/v1/evaluation":
@@ -108,7 +108,7 @@ func (f *fakePontive) recorded(path string) []map[string]any {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	switch path {
-	case "/v1/decisions":
+	case "/v1/transactions/authorize":
 		return append([]map[string]any(nil), f.decisions...)
 	case "/access/v1/evaluation":
 		return append([]map[string]any(nil), f.checks...)

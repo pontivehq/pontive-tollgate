@@ -13,7 +13,7 @@ func (s *Server) ReadsScopes() bool { return s.m.MCP != nil && s.m.APIID != "" }
 //
 // What it finishes are the late writes (pontive-spec 58 D12): the usage of
 // each call let through while billing did not answer, by its feature's
-// on_unavailable, which pontive-go's decisions client holds in memory and
+// on_unavailable, which pontive-go's transactions client holds in memory and
 // retries until billing records it. Metrics.LateWritesPending counts them
 // down. When ctx ends first, those still unsent are given up, each logged
 // with its transaction id, and Drain returns ctx's error.

@@ -27,9 +27,9 @@ import (
 	pontive "github.com/pontivehq/pontive-go"
 	"github.com/pontivehq/pontive-go/approval"
 	"github.com/pontivehq/pontive-go/authz"
-	"github.com/pontivehq/pontive-go/decisions"
 	"github.com/pontivehq/pontive-go/management"
 	"github.com/pontivehq/pontive-go/resourceserver"
+	"github.com/pontivehq/pontive-go/transactions"
 
 	"github.com/pontivehq/tollgate/internal/expr"
 	"github.com/pontivehq/tollgate/internal/mapfile"
@@ -38,7 +38,7 @@ import (
 
 // decider asks Pontive about the calls the map's entries decide.
 type decider struct {
-	decisions *decisions.Client
+	decisions *transactions.Client
 	authz     *authz.Client
 	late      *lateWrites
 }
@@ -57,9 +57,9 @@ func newDecider(credential pontive.Credential, managementURL string, client *htt
 	if err != nil {
 		return nil, err
 	}
-	// consume_busy is retried by consume, not by the decisions client, so
+	// consume_busy is retried by consume, not by the transactions client, so
 	// that no retry is started that would end past the gateway's deadline.
-	d, err := decisions.New(decisions.Config{Management: api, Logger: logger, OnError: late.failed, BusyTimeout: -1})
+	d, err := transactions.New(transactions.Config{Management: api, Logger: logger, OnError: late.failed, BusyTimeout: -1})
 	if err != nil {
 		return nil, err
 	}
@@ -78,7 +78,7 @@ type call struct {
 	// what is the call a decision pays for: the tool's name and arguments,
 	// or the route's method and template with its path parameters and
 	// query. Its digest is the decision's call_digest.
-	what decisions.Call
+	what transactions.Call
 	// tool is the MCP tool called, args its arguments as sent, id the
 	// call's JSON-RPC id and session the MCP session it was sent in; all
 	// empty for a route.
@@ -91,10 +91,10 @@ type call struct {
 // routeCall is a route's call, as pontive-go's ConsumeMiddleware names it
 // from the http.ServeMux pattern a request matched: the request's method in
 // upper case and the route's path template, its path parameters decoded and
-// its query (decisions.RouteCall).
-func routeCall(r *request, route *mapfile.Route, params map[string]string) (decisions.Call, error) {
+// its query (transactions.RouteCall).
+func routeCall(r *request, route *mapfile.Route, params map[string]string) (transactions.Call, error) {
 	_, rawQuery, _ := strings.Cut(r.target, "?")
-	return decisions.RouteCallFor(r.method, route.Path.String(), params, rawQuery)
+	return transactions.RouteCallFor(r.method, route.Path.String(), params, rawQuery)
 }
 
 // varsOf is what an entry's expressions read of a request.
@@ -129,7 +129,7 @@ func (s *Server) decide(ctx context.Context, r *request, p *resourceserver.Princ
 	if err != nil {
 		return s.refuseCall(r, p, c, err), nil
 	}
-	req := decisions.ConsumeRequest{
+	req := transactions.ConsumeRequest{
 		Permission:    e.Permission,
 		Resource:      in.resource,
 		Feature:       e.Feature,
@@ -172,7 +172,7 @@ func (s *Server) decide(ctx context.Context, r *request, p *resourceserver.Princ
 // still running, and maybe charging, once the gateway has its answer. A
 // retry the deadline cuts short is answered as the busy answer before it.
 // Check gives every Check a deadline (Server.inTime).
-func (d *decider) consume(ctx context.Context, p *resourceserver.Principal, req decisions.ConsumeRequest) (*decisions.Decision, error) {
+func (d *decider) consume(ctx context.Context, p *resourceserver.Principal, req transactions.ConsumeRequest) (*transactions.Decision, error) {
 	deadline, _ := ctx.Deadline()
 	var busy error
 	for attempt := 0; ; attempt++ {
@@ -204,7 +204,7 @@ func (d *decider) consume(ctx context.Context, p *resourceserver.Principal, req 
 
 // busyWait is how long a consume_busy answer asks to wait before the next
 // attempt: its Retry-After, else a backoff from half a second, doubling to
-// 8 seconds, with jitter, as the decisions client waits.
+// 8 seconds, with jitter, as the transactions client waits.
 func busyWait(err error, attempt int) time.Duration {
 	var apiErr *management.APIError
 	if errors.As(err, &apiErr) {
@@ -229,7 +229,7 @@ func (s *Server) checkPermission(ctx context.Context, p *resourceserver.Principa
 	var unavailable *authz.UnavailableError
 	switch {
 	case errors.As(err, &unavailable):
-		return &decisions.UnavailableError{Half: decisions.HalfAuthorization, Err: unavailable}
+		return &transactions.UnavailableError{Half: transactions.HalfAuthorization, Err: unavailable}
 	case err != nil:
 		return err
 	case ev.Allowed:
@@ -239,12 +239,12 @@ func (s *Server) checkPermission(ctx context.Context, p *resourceserver.Principa
 	if reason == "" {
 		reason = management.ReasonNotPermitted
 	}
-	return &decisions.AuthorizationRefusedError{Reason: reason, RefusedSide: ev.RefusedSide, Permission: c.entry.Permission, Resource: in.resource}
+	return &transactions.AuthorizationRefusedError{Reason: reason, RefusedSide: ev.RefusedSide, Permission: c.entry.Permission, Resource: in.resource}
 }
 
 // inputs are what an entry's expressions compute for a call.
 type inputs struct {
-	resource decisions.Resource
+	resource transactions.Resource
 	quantity string
 	summary  string
 }
@@ -264,11 +264,11 @@ func evaluate(p *resourceserver.Principal, c *call) (inputs, error) {
 		if err != nil {
 			return in, &evalError{field: "resource.id", src: e.Resource.ID.Source(), err: err}
 		}
-		in.resource = decisions.Resource{Type: e.Resource.Type, ID: id}
+		in.resource = transactions.Resource{Type: e.Resource.Type, ID: id}
 	} else {
 		in.resource.Type, in.resource.ID = permissionObject(p)
 		if in.resource.Type == "" {
-			return in, &decisions.AuthorizationRefusedError{Reason: management.ReasonNotPermitted, Permission: e.Permission}
+			return in, &transactions.AuthorizationRefusedError{Reason: management.ReasonNotPermitted, Permission: e.Permission}
 		}
 	}
 	if e.Quantity != nil {
@@ -317,15 +317,15 @@ func permissionObject(p *resourceserver.Principal) (resourceType, resourceID str
 // bound to the call's arguments by their digest; on a route, as the SDK's
 // route middleware sends it, the entry's summary alone, and none without
 // one.
-func decisionApproval(c *call, in inputs) *decisions.Approval {
+func decisionApproval(c *call, in inputs) *transactions.Approval {
 	if c.tool == "" {
 		if in.summary == "" {
 			return nil
 		}
-		return &decisions.Approval{Summary: in.summary}
+		return &transactions.Approval{Summary: in.summary}
 	}
 	ac := checkApproval(c, in)
-	return &decisions.Approval{Summary: ac.Summary, DetailsDigest: ac.DetailsDigest}
+	return &transactions.Approval{Summary: ac.Summary, DetailsDigest: ac.DetailsDigest}
 }
 
 // checkApproval is an action check's approval context, as decisionApproval
@@ -350,7 +350,7 @@ func checkApproval(c *call, in inputs) approval.Context {
 // is not run, transaction_id_required. An expression naming what the call
 // does not carry gives none. One the decision route would refuse, not 1 to
 // 128 printable ASCII characters, is invalid_request, a
-// *decisions.CallerError saying where the caller sets one: on MCP the
+// *transactions.CallerError saying where the caller sets one: on MCP the
 // SDK's ToolTransactionID says it of an idempotency_key argument or a
 // session's id, in the words Tollgate used before the SDK did.
 func transactionID(r *request, c *call) (string, error) {
@@ -374,12 +374,12 @@ func transactionID(r *request, c *call) (string, error) {
 	case mapped != "":
 		txn = mapped
 	case c.tool != "":
-		return decisions.ToolTransactionID("", c.args, c.session, c.id)
+		return transactions.ToolDecisionID("", c.args, c.session, c.id)
 	case e.TransactionID == nil:
 		txn = r.get("Idempotency-Key")
 	}
 	if txn == "" {
-		return "", fmt.Errorf("%w: the route's call carries no Idempotency-Key header, and its entry gives none", decisions.ErrTransactionIDRequired)
+		return "", fmt.Errorf("%w: the route's call carries no Idempotency-Key header, and its entry gives none", transactions.ErrTransactionIDRequired)
 	}
 	if problem := transactionIDProblem(txn); problem != "" {
 		text := "the call's transaction id is invalid; send the call again with an Idempotency-Key header of " + transactionIDForm
@@ -387,7 +387,7 @@ func transactionID(r *request, c *call) (string, error) {
 			// The map's own expression gave it: the caller cannot choose another.
 			text = "the call's transaction id, as the gateway reads it from the call, is not " + transactionIDForm
 		}
-		return "", &decisions.CallerError{Message: text, Err: errors.New(problem)}
+		return "", &transactions.CallerError{Message: text, Err: errors.New(problem)}
 	}
 	return txn, nil
 }
@@ -449,22 +449,22 @@ type evalError struct {
 
 func (e *evalError) Error() string { return e.field + ": " + e.err.Error() }
 
-func (e *evalError) Unwrap() []error { return []error{e.err, decisions.ErrInvalidRequest} }
+func (e *evalError) Unwrap() []error { return []error{e.err, transactions.ErrInvalidRequest} }
 
-// invalidCallOf is the *decisions.CallerError a call that cannot be
+// invalidCallOf is the *transactions.CallerError a call that cannot be
 // decided as sent is answered with: 400 invalid_request on a route, and on
 // MCP a tool error, saying its Message and never an error's own text,
 // which may quote what the caller sent or name Tollgate's and pontive-go's
 // packages. err's own, which Tollgate or the SDK worded for the caller; or
-// for any other ErrInvalidRequest, which pontive-go's decisions client
+// for any other ErrInvalidRequest, which pontive-go's transactions client
 // raises before it sends anything, one in Tollgate's words, with err for
 // the log.
-func invalidCallOf(err error) *decisions.CallerError {
-	var caller *decisions.CallerError
+func invalidCallOf(err error) *transactions.CallerError {
+	var caller *transactions.CallerError
 	if errors.As(err, &caller) {
 		return caller
 	}
-	return &decisions.CallerError{Message: "the gateway could not build a decision from the call", Err: err}
+	return &transactions.CallerError{Message: "the gateway could not build a decision from the call", Err: err}
 }
 
 // refusal is a decision's or a check's error as Tollgate answers it: the
@@ -489,9 +489,9 @@ func refusalOf(err error) refusal {
 	var (
 		bearer  *resourceserver.BearerError
 		appr    *approval.RequiredError
-		authzR  *decisions.AuthorizationRefusedError
-		ent     *decisions.EntitlementRefusedError
-		unavail *decisions.UnavailableError
+		authzR  *transactions.AuthorizationRefusedError
+		ent     *transactions.EntitlementRefusedError
+		unavail *transactions.UnavailableError
 		apiErr  *management.APIError
 		authzE  *authz.Error
 	)
@@ -500,9 +500,9 @@ func refusalOf(err error) refusal {
 	case errors.As(err, &ev):
 		// The caller is told which of the call's values could not be read,
 		// the log the expression too; neither the value it read.
-		return refusal{err: &decisions.CallerError{Message: "the gateway could not read the call's " + ev.field + " from it"}, reason: "invalid_request",
+		return refusal{err: &transactions.CallerError{Message: "the gateway could not read the call's " + ev.field + " from it"}, reason: "invalid_request",
 			why: fmt.Sprintf("the entry's %s, %s, could not be evaluated for the call", ev.field, ev.src)}
-	case errors.Is(err, decisions.ErrTransactionIDRequired):
+	case errors.Is(err, transactions.ErrTransactionIDRequired):
 		return refusal{err: err, reason: "transaction_id_required"}
 	case errors.As(err, &bearer):
 		return refusal{err: err, reason: bearer.Code, refusedBy: refusedByOf(bearer),
@@ -517,25 +517,25 @@ func refusalOf(err error) refusal {
 		return refusal{err: err, reason: ent.Reason, refusedBy: management.RefusedByEntitlement}
 	case errors.As(err, &unavail):
 		reason := "authorization_unavailable"
-		if unavail.Half == decisions.HalfEntitlement {
+		if unavail.Half == transactions.HalfEntitlement {
 			reason = "entitlement_unavailable"
 		}
 		return refusal{err: err, reason: reason, failed: true}
-	case errors.Is(err, decisions.ErrCustomerUnresolved):
+	case errors.Is(err, transactions.ErrCustomerUnresolved):
 		return refusal{err: err, reason: "customer_unresolved"}
-	case errors.Is(err, decisions.ErrIdempotencyKeyReused):
+	case errors.Is(err, transactions.ErrIdempotencyKeyReused):
 		return refusal{err: err, reason: management.CodeIdempotencyKeyReused}
-	case errors.Is(err, decisions.ErrIdempotencyKeyExhausted):
+	case errors.Is(err, transactions.ErrIdempotencyKeyExhausted):
 		return refusal{err: err, reason: management.CodeIdempotencyKeyExhausted}
 	case errors.As(err, &authzE) && errors.Is(err, authz.ErrInvalidToken):
 		return refusalOf(pontiveRefusedToken())
 	case errors.As(err, &authzE) && (errors.Is(err, authz.ErrActorInvalid) || errors.Is(err, authz.ErrActorRefused)):
-		return refusal{err: &decisions.AuthorizationRefusedError{Reason: authzE.Code}, reason: authzE.Code, refusedBy: management.RefusedByAuthorization}
+		return refusal{err: &transactions.AuthorizationRefusedError{Reason: authzE.Code}, reason: authzE.Code, refusedBy: management.RefusedByAuthorization}
 	case errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusTooManyRequests:
 		return refusal{err: err, reason: label(apiErr.Code, "rate_limited")}
 	case errors.As(err, &apiErr) && apiErr.Code == resourceserver.CodeInvalidToken:
 		return refusalOf(pontiveRefusedToken())
-	case errors.Is(err, decisions.ErrInvalidRequest):
+	case errors.Is(err, transactions.ErrInvalidRequest):
 		return refusal{err: invalidCallOf(err), reason: "invalid_request"}
 	case errors.As(err, &apiErr) && apiErr.StatusCode < http.StatusInternalServerError &&
 		apiErr.StatusCode != http.StatusUnauthorized && apiErr.StatusCode != http.StatusForbidden:
@@ -545,7 +545,7 @@ func refusalOf(err error) refusal {
 	}
 	// Not answered: a network failure, a timeout, a 5xx, or the decision
 	// key refused.
-	return refusal{err: &decisions.UnavailableError{Half: decisions.HalfAuthorization, Err: err}, reason: "authorization_unavailable", failed: true}
+	return refusal{err: &transactions.UnavailableError{Half: transactions.HalfAuthorization, Err: err}, reason: "authorization_unavailable", failed: true}
 }
 
 // pontiveRefusedToken is the 401 of a token Pontive would not accept,
@@ -587,9 +587,9 @@ func (s *Server) refuseCall(r *request, p *resourceserver.Principal, c *call, er
 // route.
 func (s *Server) answerRefusal(r *request, p *resourceserver.Principal, entry, tool string, id json.RawMessage, ref refusal) *authv3.CheckResponse {
 	r.reason, r.refusedBy, r.failed = label(ref.reason, "other"), ref.refusedBy, ref.failed
-	resp := decisions.GatewayErrorResponse(ref.err)
+	resp := transactions.GatewayErrorResponse(ref.err)
 	if tool != "" && !ref.http && hasID(id) {
-		resp = resourceserver.ToolErrorResponse(id, decisions.GatewayToolResultText(tool, ref.err))
+		resp = resourceserver.ToolErrorResponse(id, transactions.GatewayToolResultText(tool, ref.err))
 	}
 	why := ref.why
 	if why == "" {
