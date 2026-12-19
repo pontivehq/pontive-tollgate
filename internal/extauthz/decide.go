@@ -374,7 +374,7 @@ func transactionID(r *request, c *call) (string, error) {
 	case mapped != "":
 		txn = mapped
 	case c.tool != "":
-		return transactions.ToolDecisionID("", c.args, c.session, c.id)
+		return transactions.ToolTransactionID("", c.args, c.session, c.id)
 	case e.TransactionID == nil:
 		txn = r.get("Idempotency-Key")
 	}
