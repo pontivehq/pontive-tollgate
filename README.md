@@ -15,7 +15,7 @@ Charging is opt-in per route: an entry with a billing feature is checked and cha
 
 <!-- x-release-please-start-version -->
 
-**Status:** released; the latest release is 0.1.4. To set it up beside Envoy, Istio or agentgateway, follow the guide [Authorize calls at your gateway](https://www.pontive.com/docs/guides/authorize-calls-at-your-gateway).
+**Status:** released; the latest release is 0.1.5. To set it up beside Envoy, Istio or agentgateway, follow the guide [Authorize calls at your gateway](https://www.pontive.com/docs/guides/authorize-calls-at-your-gateway).
 
 <!-- x-release-please-end -->
 
@@ -157,7 +157,7 @@ The image is `ghcr.io/pontivehq/tollgate`, for `linux/amd64` and `linux/arm64`: 
 ```sh
 docker run --rm -e PONTIVE_SECRET_KEY -p 9001:9001 -p 9090:9090 \
   -v "$PWD/tollgate.yaml:/etc/tollgate/tollgate.yaml:ro" \
-  ghcr.io/pontivehq/tollgate:v0.1.4
+  ghcr.io/pontivehq/tollgate:v0.1.5
 ```
 <!-- x-release-please-end -->
 
