@@ -18,7 +18,7 @@ services:
     depends_on: [tollgate, upstream]
 
   tollgate:
-    image: ghcr.io/pontivehq/tollgate:v0.1.4 # x-release-please-version
+    image: ghcr.io/pontivehq/tollgate:v0.1.5 # x-release-please-version
     environment:
       PONTIVE_SECRET_KEY: ${PONTIVE_SECRET_KEY:?set PONTIVE_SECRET_KEY to a decision key of your instance}
     volumes:

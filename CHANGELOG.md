@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.5](https://github.com/pontivehq/tollgate/compare/v0.1.4...v0.1.5) (2026-12-19)
+
+
+### Bug Fixes
+
+* **deps:** pontive-go v0.23.13, whose transactions package asks POST /v1/transactions/authorize ([143d91e](https://github.com/pontivehq/tollgate/commit/143d91e3c0221a79671fa0ef02519b8a300dbbca))
+* **deps:** pontive-go v0.23.14, whose ToolTransactionID has its name back ([023a116](https://github.com/pontivehq/tollgate/commit/023a116d8e577e2f58c224e697c7d33f32537947))
+
 ## [0.1.4](https://github.com/pontivehq/tollgate/compare/v0.1.3...v0.1.4) (2026-12-18)
 
 
